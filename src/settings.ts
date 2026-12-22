@@ -1,6 +1,14 @@
 import { App, PluginSettingTab, Setting, Notice, ButtonComponent } from "obsidian";
 import type RemoteMeetingRecorderPlugin from "./main";
 import type { RecorderSource } from "./types";
+import {
+  LEVEL_MODES,
+  LEVEL_MODE_DESCRIPTIONS,
+  LEVEL_MODE_LABELS,
+  levelFlagsOf,
+  levelModeOf,
+  type LevelMode,
+} from "./levelMode";
 import { binCandidates } from "./util/resolveBin";
 import { DoctorModal } from "./ui/DoctorModal";
 import {
@@ -21,6 +29,7 @@ export interface RMRSettings {
   stateDir: string;
   sampleRate: number;
   channels: number;
+  /** 録音レベルの既定は defaultAgc と enableManualMixer の組で表す（変換は levelMode.ts）。 */
   defaultAgc: boolean;
   /** マイクのノイズゲート閾値（AGC 有効時）。"off" もしくは dBFS 文字列（例 "-40"）。 */
   micNoiseGate: string;
@@ -178,21 +187,34 @@ export class RMRSettingTab extends PluginSettingTab {
       (v) => (s.defaultSource = v as RecorderSource)
     );
 
-    this.bindToggle(
-      "音量の自動調整（AGC）",
-      "録音中の音量を自動でそろえます（小さい声は最大 +12 dB まで持ち上げ、目標 -20 dBFS）。" +
-        "聞き取り・文字起こしが安定します。オフにすると録れたままの音量バランスになります。" +
-        "歪み防止のリミッター（-1 dBFS）はオフでも常に掛かります。" +
-        "加えて、全体の音量を -14 dBFS へ揃える仕上げ正規化も行います（macOS は保存時・Windows は録音中）。",
-      () => s.defaultAgc,
-      (v) => (s.defaultAgc = v)
+    this.bindDropdown(
+      "録音レベルの既定",
+      "録音ビューの初期値です。録音ごとに録音ビューで切り替えられます。" +
+        LEVEL_MODES.map((m) => `【${LEVEL_MODE_LABELS[m]}】${LEVEL_MODE_DESCRIPTIONS[m]}`).join("。") +
+        "。自動の調整幅は、上げるのが最大 12 dB、下げるのが最大 18 dB です（目標 -20 dBFS）。" +
+        "歪み防止のリミッター（-1 dBFS）はどのモードでも常に掛かります。" +
+        "仕上げでは全体の音量を -14 dBFS へそろえます" +
+        "（macOS は保存時・Windows は録音中。Windows の手動では行いません）。" +
+        "Windows では、どのモードでもマイクに標準の自動音量調整が掛かります。",
+      LEVEL_MODES.map((m): [string, string] => [
+        m,
+        m === "auto" ? `${LEVEL_MODE_LABELS[m]}（推奨）` : LEVEL_MODE_LABELS[m],
+      ]),
+      () => levelModeOf(s.defaultAgc, s.enableManualMixer),
+      (v) => {
+        const mode = v as LevelMode;
+        const flags = levelFlagsOf(mode);
+        s.defaultAgc = flags.agc;
+        s.enableManualMixer = flags.manualMix;
+        this.plugin.applyDefaultLevelMode(mode);
+      }
     );
 
     this.bindDropdown(
       "マイクのノイズゲート（無音カット）",
       "マイク入力がこの音量以下なら「無音」とみなして録音レベルをほぼ 0 まで下げます。" +
         "会話の合間の環境ノイズや息継ぎが録音に乗らなくなります。しきい値が高い（0 に近い）ほど強くカットします" +
-        "（小声も切れやすくなります）。Auto gain・手動ミキサーのどちらのモードでも効きます。",
+        "（小声も切れやすくなります）。録音レベルが自動・手動・調整なしのどれでも効きます。",
       [
         ["off", "オフ（カットしない）"],
         ["-48", "弱（-48 dBFS・かなり静かな音だけカット）"],
@@ -217,16 +239,6 @@ export class RMRSettingTab extends PluginSettingTab {
       ],
       () => s.sysNoiseGate,
       (v) => (s.sysNoiseGate = v)
-    );
-
-    this.bindToggle(
-      "手動ミキサーを既定にする",
-      "録音ビューの初期モードを手動ミキサーにします。オンのとき AGC は無効になり、" +
-        "録音中にシステム音とマイクのレベルを 2 本のフェーダーで個別に調整できます（メーターも 2 本）。" +
-        "フェーダーで作ったバランスは保存時もそのまま保たれます（仕上げの正規化は全体に同じゲインを" +
-        "掛けるだけなので、ソース間のバランスは変わりません）。録音ごとに録音ビューで Auto / 手動を切り替えられます。",
-      () => s.enableManualMixer,
-      (v) => (s.enableManualMixer = v)
     );
 
     // 入力デバイス（macOS=sysrec list-devices / Windows=enumerateDevices で非同期に populate）

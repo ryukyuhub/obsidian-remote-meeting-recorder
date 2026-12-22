@@ -28,6 +28,7 @@ export { nextAgcState, initialAgcState, rmsOf, AGC_TARGET_RMS, AGC_GATE_RMS, AGC
 export { nextNormalizerState, initialNormalizerState, NORM_TARGET_RMS, NORM_GATE_RMS, NORM_MAX_GAIN, NORM_MIN_GAIN, NORM_WARMUP_SEC } from "./src/recorder/agc";
 export { nextGateState, initialGateState, gateOpenRmsOf, GATE_FLOOR, GATE_HOLD_SEC, GATE_OPEN_TAU, GATE_CLOSE_TAU } from "./src/recorder/agc";
 export { isBlockedSpawnError, isBlockedExit, isMissingDllExit, describeExitCode } from "./src/util/winBlock";
+export { levelModeOf, levelFlagsOf, levelModeHint, LEVEL_MODES } from "./src/levelMode";
 `;
 const result = await build({
   stdin: { contents: entry, resolveDir: repoRoot, sourcefile: "e2e-entry.ts", loader: "ts" },
@@ -630,8 +631,46 @@ function testWinBlockDetection() {
 }
 
 // ====================================================================
+// [17] 録音レベルのモードと agc / manualMix の対応（Issue #12）。
+function testLevelMode() {
+  console.log("\n[17] 録音レベル（自動／手動／調整なし）の対応");
+  for (const [agc, manualMix, expected] of [
+    [true, false, "auto"],
+    [false, true, "manual"],
+    [false, false, "none"],
+    [true, true, "manual"], // 旧設定で両方オンなら手動を優先
+  ]) {
+    const mode = api.levelModeOf(agc, manualMix);
+    ok(mode === expected, `agc=${agc} manualMix=${manualMix} → ${expected}（実際: ${mode}）`);
+  }
+  const expectedFlags = {
+    auto: { agc: true, manualMix: false },
+    manual: { agc: false, manualMix: true },
+    none: { agc: false, manualMix: false },
+  };
+  ok(api.LEVEL_MODES.length === 3, "モードは 3 つ");
+  for (const mode of api.LEVEL_MODES) {
+    ok(!api.levelModeHint(mode, false).includes("Windows"), `${mode}: macOS では Windows の断りを出さない`);
+    ok(
+      api.levelModeHint(mode, true).includes("Windows") === (mode !== "auto"),
+      `${mode}: Windows の断りは手動・調整なしだけに出す`
+    );
+  }
+  for (const mode of api.LEVEL_MODES) {
+    const f = api.levelFlagsOf(mode);
+    const e = expectedFlags[mode];
+    ok(
+      f.agc === e.agc && f.manualMix === e.manualMix,
+      `${mode} → agc=${e.agc} manualMix=${e.manualMix}`
+    );
+    ok(api.levelModeOf(f.agc, f.manualMix) === mode, `${mode} は往復しても変わらない`);
+  }
+}
+
+// ====================================================================
 try {
   testWinBlockDetection();
+  testLevelMode();
   testWebAgcCore();
   testWebNormalizerCore();
   testWebGateCore();

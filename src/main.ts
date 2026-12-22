@@ -14,6 +14,7 @@ import { DEFAULT_SETTINGS, RMRSettingTab, type RMRSettings } from "./settings";
 import { createContext, getVaultBasePath, type RecorderContext } from "./context";
 import { DoctorModal } from "./ui/DoctorModal";
 import { StatusBarController } from "./ui/statusBar";
+import type { LevelMode } from "./levelMode";
 import { RecordingView, RECORDING_VIEW_TYPE } from "./ui/RecordingView";
 import type {
   PendingRecovery,
@@ -293,6 +294,15 @@ export default class RemoteMeetingRecorderPlugin extends Plugin {
   }
   unregisterRecordingView(view: RecordingView): void {
     this.recordingViews.delete(view);
+  }
+
+  /**
+   * 設定画面の「録音レベルの既定」を、開いている全録音ビューへ反映する（最後の操作を優先）。
+   * saveSettings() は無関係な変更でも呼ばれ、そこで読み直すとビューでの一時的な選択が
+   * 消えるため、この項目を変えたときだけ呼ぶ。
+   */
+  applyDefaultLevelMode(mode: LevelMode): void {
+    for (const v of this.recordingViews) v.setLevelMode(mode);
   }
 
   async openRecordingView(): Promise<void> {

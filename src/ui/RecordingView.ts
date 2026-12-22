@@ -2,6 +2,14 @@ import { ItemView, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian";
 import type RemoteMeetingRecorderPlugin from "../main";
 import type { RecorderSource } from "../types";
 import type { MicDevice } from "../recorder/devices";
+import {
+  LEVEL_MODES,
+  LEVEL_MODE_LABELS,
+  levelFlagsOf,
+  levelModeHint,
+  levelModeOf,
+  type LevelMode,
+} from "../levelMode";
 import { WaveformRenderer } from "../audio/waveform";
 import { defaultFilename, formatElapsed } from "../util/time";
 import { pickMarkdownNote } from "./NotePicker";
@@ -37,11 +45,10 @@ export class RecordingView extends ItemView {
   private vSource: RecorderSource;
   private vSaveDir: string;
   private vTitle: string;
-  private vAgc: boolean;
   private vMicDevice: string;
   private vMonitor: boolean;
-  // 手動ミキサー（Manual モード）と、ソース別ゲイン(dB)
-  private vManualMix: boolean;
+  // 録音レベル（自動／手動／調整なし）と、手動時のソース別ゲイン(dB)
+  private vLevelMode: LevelMode;
   private vSystemGainDb: number;
   private vMicGainDb: number;
 
@@ -63,7 +70,9 @@ export class RecordingView extends ItemView {
   private advancedOpen = false;
 
   // このビュー専用のラジオグループ名（本文ペインとサイドバーに同時に開いても独立させる）
-  private readonly radioGroup = `rmr-source-${++viewSeq}`;
+  private readonly viewId = ++viewSeq;
+  private readonly sourceRadioGroup = `rmr-source-${this.viewId}`;
+  private readonly levelRadioGroup = `rmr-level-${this.viewId}`;
 
   constructor(leaf: WorkspaceLeaf, plugin: RemoteMeetingRecorderPlugin) {
     super(leaf);
@@ -72,10 +81,9 @@ export class RecordingView extends ItemView {
     this.vSource = s.defaultSource;
     this.vSaveDir = s.defaultSaveDir;
     this.vTitle = defaultFilename();
-    this.vAgc = s.defaultAgc;
     this.vMicDevice = s.inputDeviceUid;
     this.vMonitor = s.monitor;
-    this.vManualMix = s.enableManualMixer;
+    this.vLevelMode = levelModeOf(s.defaultAgc, s.enableManualMixer);
     this.vSystemGainDb = s.defaultSystemGainDb;
     this.vMicGainDb = s.defaultMicGainDb;
   }
@@ -121,6 +129,15 @@ export class RecordingView extends ItemView {
     if (this.plugin.activeRecording && this.meterCanvases.length) {
       this.startWaveform();
     }
+  }
+
+  /**
+   * 外部から呼ばれる: 設定画面で「録音レベルの既定」が変わったので、このビューの選択も合わせる。
+   * 録音中の表示は activeRecording 由来なので変わらず、次の録音から新しい値になる。
+   */
+  setLevelMode(mode: LevelMode): void {
+    this.vLevelMode = mode;
+    if (!this.recording) this.render();
   }
 
   /** 外部（ファイル右クリック等）から埋め込み先ノートを設定して再描画。録音中は変更不可。 */
@@ -331,13 +348,13 @@ export class RecordingView extends ItemView {
     (["both", "system", "mic"] as RecorderSource[]).forEach((src) => {
       const lbl = opts.createEl("label", { cls: "rmr-radio" });
       if (locked) lbl.addClass("rmr-disabled");
-      const input = lbl.createEl("input", { attr: { type: "radio", name: this.radioGroup } });
+      const input = lbl.createEl("input", { attr: { type: "radio", name: this.sourceRadioGroup } });
       input.checked = current === src;
       input.disabled = locked;
       input.addEventListener("change", () => {
         if (!input.checked) return;
         this.vSource = src;
-        // 手動ミキサーはソースでフェーダー本数が変わるので再描画（非録音時のみ）。
+        // 録音レベルが手動のときはソースでフェーダー本数が変わるので再描画（非録音時のみ）。
         if (!locked) this.render();
       });
       lbl.createSpan({ text: sourceLabel(src) });
@@ -410,7 +427,7 @@ export class RecordingView extends ItemView {
   }
 
   /**
-   * ラベル付きチェックボックス行の共通生成（試聴 / 自動ゲイン等）。
+   * ラベル付きチェックボックス行の共通生成（試聴 / ミニ制御窓）。
    * 説明文まで含めて label にするので、文字のどこを押しても切り替わる（Issue #7）。
    */
   private buildCheckboxRow(
@@ -449,25 +466,37 @@ export class RecordingView extends ItemView {
   }
 
   /**
-   * レベル調整の行群。「手動ミキサー」トグル（Manual モード＝AGC 置き換え）と、
-   * Manual 時はソース別フェーダー、Auto 時は「自動ゲイン」チェックを出す。
+   * 録音レベルの行群。モード（自動／手動／調整なし）のラジオと選択中モードの説明文を出し、
+   * 手動のときだけソース別フェーダーを足す。
    * モード切替は録音中ロック。フェーダーは試聴と同じく録音中もライブ変更可。
    */
   private buildLevelRows(panel: HTMLElement, locked: boolean): void {
     const active = this.plugin.activeRecording;
-    const isManual = active ? active.manualMix : this.vManualMix;
+    const mode = active ? levelModeOf(active.agc === "on", active.manualMix) : this.vLevelMode;
 
-    this.buildCheckboxRow(panel, "手動ミキサー", {
-      checked: isManual,
-      disabled: locked,
-      hint: "システム音とマイクを個別に手動調整（自動のレベル調整は無効）",
-      onChange: (checked) => {
-        this.vManualMix = checked;
-        this.render();
-      },
+    const opts = this.addRow(panel, "録音レベル", "rmr-radios");
+    opts.parentElement?.addClass("rmr-level-row");
+    for (const m of LEVEL_MODES) {
+      const lbl = opts.createEl("label", { cls: "rmr-radio" });
+      if (locked) lbl.addClass("rmr-disabled");
+      const input = lbl.createEl("input", {
+        attr: { type: "radio", name: this.levelRadioGroup },
+      });
+      input.checked = mode === m;
+      input.disabled = locked;
+      input.addEventListener("change", () => {
+        if (!input.checked) return;
+        this.vLevelMode = m;
+        this.render(); // 説明文とフェーダーの有無が変わる
+      });
+      lbl.createSpan({ text: LEVEL_MODE_LABELS[m] });
+    }
+    opts.createDiv({
+      cls: "rmr-hint rmr-level-desc",
+      text: levelModeHint(mode, process.platform === "win32"),
     });
 
-    if (isManual) {
+    if (mode === "manual") {
       const src = active ? active.source : this.vSource;
       if (src !== "mic") {
         this.buildFaderRow(panel, "システム音", this.vSystemGainDb, (db) => {
@@ -481,18 +510,11 @@ export class RecordingView extends ItemView {
           this.plugin.setMicGain(db);
         });
       }
-    } else {
-      this.buildCheckboxRow(panel, "自動ゲイン", {
-        checked: active ? active.agc === "on" : this.vAgc,
-        disabled: locked,
-        hint: "小さすぎる声を自動で持ち上げる",
-        onChange: (checked) => (this.vAgc = checked),
-      });
     }
   }
 
   /**
-   * ノイズゲート（無音カット）の行群。AGC・手動ミキサーのどちらとも独立に効く（切るのはゲート
+   * ノイズゲート（無音カット）の行群。録音レベルのどのモードでも効く（切るのはゲート
    * 設定の「オフ」のみ・設定画面と双方向同期）。録音開始時に固定される値
    * （macOS: sysrec 引数 / Windows: Web 録音の初期化）なので、録音中はロック（次の録音から反映）。
    */
@@ -595,11 +617,10 @@ export class RecordingView extends ItemView {
         source: this.vSource,
         saveDirDisplay: this.vSaveDir,
         filename: this.vTitle,
-        agc: this.vAgc,
+        ...levelFlagsOf(this.vLevelMode),
         label: this.vTitle,
         micDevice: this.vMicDevice,
         monitor: this.vMonitor,
-        manualMix: this.vManualMix,
         systemGainDb: this.vSystemGainDb,
         micGainDb: this.vMicGainDb,
         embedNotePath: this.vEmbedFile?.path,

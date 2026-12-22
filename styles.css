@@ -187,7 +187,7 @@
   width: 7em; /* 最長「システムゲート」（7文字）が収まる幅 */
   color: var(--text-muted);
   flex-shrink: 0;
-  white-space: nowrap; /* 「手動ミキサー」等の項目名を折り返さない */
+  white-space: nowrap; /* 「システムゲート」等の項目名を折り返さない */
 }
 .rmr-row-control {
   flex: 1;
@@ -195,6 +195,14 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+/* 録音レベル: 説明文で 2 段になるので、ラベルは 1 段目（ラジオ）の文字に揃える */
+.rmr-level-row {
+  align-items: baseline;
+}
+.rmr-level-desc {
+  flex-basis: 100%; /* ラジオの下の段に置き、幅に応じて折り返す */
+  padding: 0 9px; /* 左端をラジオと揃える */
 }
 /* 狭いサイドバーではラベルを上に積んで、コントロールに幅を譲る */
 @container (max-width: 400px) {
