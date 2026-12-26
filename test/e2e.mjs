@@ -14,8 +14,8 @@ fs.chmodSync(fakeBin, 0o755);
 
 // --- 状態機械 API を obsidian 非依存でバンドル ---
 const entry = `
-export { startRecording, StartError } from "./src/recorder/start";
-export { stopRecording, finalizeSession } from "./src/recorder/stop";
+export { startRecording, StartError, resolveOutPath } from "./src/recorder/start";
+export { stopRecording, finalizeSession, STOP_WAIT } from "./src/recorder/stop";
 export { remix } from "./src/recorder/mix";
 export { sweepOrphans } from "./src/recorder/sweep";
 export { newSessionId, writeSessionMeta, readSessionMeta, listSessions } from "./src/state/sessionStore";
@@ -23,11 +23,15 @@ export { makePaths, sessionPaths } from "./src/state/paths";
 export { intermediatePaths, existsWithSize } from "./src/util/fsx";
 export { isAlive } from "./src/recorder/spawn";
 export { SessionWatcher } from "./src/recorder/watch";
-export { restoreInProgressSessions } from "./src/recorder/restore";
+export { restoreInProgressSessions, inspectStopError } from "./src/recorder/restore";
 export { nextAgcState, initialAgcState, rmsOf, AGC_TARGET_RMS, AGC_GATE_RMS, AGC_MAX_GAIN, AGC_MIN_GAIN } from "./src/recorder/agc";
 export { nextNormalizerState, initialNormalizerState, NORM_TARGET_RMS, NORM_GATE_RMS, NORM_MAX_GAIN, NORM_MIN_GAIN, NORM_WARMUP_SEC } from "./src/recorder/agc";
 export { nextGateState, initialGateState, gateOpenRmsOf, GATE_FLOOR, GATE_HOLD_SEC, GATE_OPEN_TAU, GATE_CLOSE_TAU } from "./src/recorder/agc";
 export { isBlockedSpawnError, isBlockedExit, isMissingDllExit, describeExitCode } from "./src/util/winBlock";
+export { createRecorderBackend } from "./src/recorder/backend";
+export { WebRecorder } from "./src/recorder/webCapture";
+export { startWebRecording } from "./src/recorder/startWeb";
+export { SavingSessions } from "./src/recorder/savingSessions";
 export { levelModeOf, levelFlagsOf, levelModeHint, LEVEL_MODES } from "./src/levelMode";
 `;
 const result = await build({
@@ -668,9 +672,449 @@ function testLevelMode() {
 }
 
 // ====================================================================
+// [18] 停止〜保存完了の「保存中」状態と、watcher からの通知（Issue #11）。
+function testSavingSessions() {
+  console.log("\n[18] 保存中状態（SavingSessions）: 開始・重複開始・解除");
+  const s = new api.SavingSessions();
+  ok(s.size === 0 && !s.has("a") && s.startTimeOf("a") === null, "初期状態は保存中なし");
+  ok(s.longestElapsedSec(5000) === 0, "保存中が無ければ経過は 0 秒");
+
+  ok(s.begin("a", 1000) === true, "開始できる");
+  ok(s.has("a") && s.size === 1 && s.startTimeOf("a") === 1000, "保存中になり開始時刻を持つ");
+  ok(s.begin("a", 9000) === false, "重複開始は false（二重停止の防止）");
+  ok(s.startTimeOf("a") === 1000, "重複開始で開始時刻は変わらない");
+  ok(s.elapsedSec("a", 4900) === 3, "経過秒は切り捨て");
+  ok(s.elapsedSec("a", 0) === 0, "時計が巻き戻っても負にならない");
+
+  s.begin("b", 3000);
+  ok(s.longestElapsedSec(6000) === 5, "複数あるときは最も長い経過秒を返す");
+  ok(s.end("a") === true && !s.has("a") && s.has("b"), "解除は対象のセッションだけに効く");
+  ok(s.end("a") === false, "二重の解除は何もしない");
+  ok(s.end("b") === true && s.size === 0, "全件解除で 0 件に戻る");
+  ok(s.begin("a", 7000) === true, "解除後は再び開始できる");
+}
+
+/** 死亡 pid のセッションを watcher に渡し、終端までの通知順を記録する。 */
+async function runWatcherOnDeadSession(ctx, meta, onFinalizing = () => {}) {
+  const calls = [];
+  let w;
+  const ev = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("watcher が終端に届かない")), 15000);
+    w = new api.SessionWatcher(
+      ctx,
+      meta,
+      () => {},
+      (e) => {
+        calls.push("terminal");
+        clearTimeout(timer);
+        resolve(e);
+      },
+      () => {
+        calls.push("finalizing");
+        onFinalizing();
+      }
+    );
+    w.start();
+  }).finally(() => w.stop());
+  return { ev, calls };
+}
+
+async function testWatcherNotifiesFinalizing() {
+  console.log("\n[18b] SessionWatcher: finalize 開始を onTerminal より前に 1 回だけ通知");
+  const { ctx, recDir, paths } = makeCtx("saving-watch");
+  const out = path.join(recDir, "saving1.m4a");
+  fs.writeFileSync(out, "recorded");
+  const meta = {
+    id: api.newSessionId(), pid: 999999, platform: "darwin", source: "system", agc: "on",
+    out, bin: fakeBin, startedAt: Date.now(),
+  };
+  api.writeSessionMeta(paths, meta);
+  const { ev, calls } = await runWatcherOnDeadSession(ctx, meta);
+  // 終端後も tick が残っていれば再通知されるので、次の判定周期（3 秒）を越えて待つ
+  await new Promise((r) => setTimeout(r, 3500));
+  ok(ev.event === "stopped", `event=stopped（実際: ${ev.event}）`);
+  ok(calls.join(",") === "finalizing,terminal", `通知順（実際: ${calls.join(",")}）`);
+}
+
+async function testWatcherSurvivesNotifyFailure() {
+  console.log("\n[18e] SessionWatcher: 保存開始の通知が例外でも保存して終端に届く");
+  const { ctx, recDir, paths } = makeCtx("saving-throw");
+  const out = path.join(recDir, "throw1.m4a");
+  fs.writeFileSync(out, "recorded");
+  const meta = {
+    id: api.newSessionId(), pid: 999999, platform: "darwin", source: "system", agc: "on",
+    out, bin: fakeBin, startedAt: Date.now(),
+  };
+  api.writeSessionMeta(paths, meta);
+  const { ev, calls } = await muteErrors(() =>
+    runWatcherOnDeadSession(ctx, meta, () => { throw new Error("ui failed"); })
+  );
+  ok(ev.event === "stopped", `event=stopped（実際: ${ev.event}）`);
+  ok(calls.join(",") === "finalizing,terminal", `通知順（実際: ${calls.join(",")}）`);
+}
+
+/** 想定内のエラーログで結果を読みにくくしない。 */
+async function muteErrors(fn) {
+  const original = console.error;
+  console.error = () => {};
+  try {
+    return await fn();
+  } finally {
+    console.error = original;
+  }
+}
+
+async function testStopErrorRecovery() {
+  console.log("\n[18f] stop-error: 音声が残っていれば復旧できる・録音中なら復旧させない");
+  const { ctx, recDir, paths } = makeCtx("stop-error");
+  const newSession = (name, pid) => {
+    const out = path.join(recDir, `${name}.m4a`);
+    const inter = api.intermediatePaths(out);
+    fs.writeFileSync(inter.sys, `${name}-sys`);
+    const meta = {
+      id: api.newSessionId(), pid, platform: "darwin", source: "both", agc: "on",
+      out, bin: fakeBin, startedAt: Date.now(),
+    };
+    api.writeSessionMeta(paths, meta);
+    return { out, inter, meta };
+  };
+
+  // 最終ファイルの位置をディレクトリで塞ぎ、rescue の rename を失敗させる（root でも失敗する）
+  const a = newSession("blocked", 999999);
+  fs.mkdirSync(a.out);
+  const err = await api.finalizeSession(ctx, a.meta).then(() => null, (e) => e);
+  ok(err !== null, "前提: 保存処理が例外で落ちる");
+  ok(exists(a.inter.sys), "中間ファイルは残っている");
+  const state = api.inspectStopError(ctx, a.meta.id);
+  ok(state.kind === "recoverable" && state.meta.id === a.meta.id, `復旧できると判定（実際: ${state.kind}）`);
+  fs.rmdirSync(a.out);
+  const rev = await api.remix(ctx, { sessionId: a.meta.id });
+  ok(rev.event === "remixed", `原因の解消後は復旧できる（実際: ${rev.event}）`);
+  ok(fs.readFileSync(a.out, "utf8").startsWith("blocked-sys"), "元の音声が最終ファイルになる");
+
+  // 生存中の録音: stopped が記録されるまでは対象にしない
+  const b = newSession("alive", process.pid);
+  ok(api.inspectStopError(ctx, b.meta.id).kind === "still-recording", "録音中なら復旧対象にしない");
+  fs.writeFileSync(api.sessionPaths(paths, b.meta.id).status, '{"durationSec":3,"event":"stopped"}\n');
+  ok(api.inspectStopError(ctx, b.meta.id).kind === "recoverable", "stopped 記録後なら終了待ちの間でも対象にする");
+
+  // 素材が無い / セッションが無い
+  const c = newSession("empty", 999999);
+  fs.unlinkSync(c.inter.sys);
+  ok(api.inspectStopError(ctx, c.meta.id).kind === "none", "中間ファイルが無ければ対象にしない");
+  ok(api.inspectStopError(ctx, "no-such-session").kind === "none", "セッションが無ければ対象にしない");
+}
+
+async function testStopTimeoutKeepsRecording() {
+  console.log("\n[18g] 停止要求後も sysrec が終わらない: ファイルに触らず、終了後に復旧できる");
+  const { ctx, root, recDir, paths } = makeCtx("stop-timeout");
+  ok(api.STOP_WAIT.tries * api.STOP_WAIT.everyMs === 20000, "本番の待ち時間は 20 秒のまま");
+
+  const gate = path.join(root, "gate");
+  process.env.FAKE_STOP_GATE = gate;
+  const started = await api
+    .startRecording(ctx, startOpts(recDir, "both", "slow"))
+    .finally(() => delete process.env.FAKE_STOP_GATE);
+  const { sessionId, out, pid } = started;
+  const inter = api.intermediatePaths(out);
+  const sp = api.sessionPaths(paths, sessionId);
+  try {
+    const ev = await api.stopRecording(ctx, sessionId, { tries: 15, everyMs: 100 });
+    ok(ev.event === "stop-error", `event=stop-error（実際: ${ev.event}）`);
+    ok(api.isAlive(pid), "sysrec を強制終了しない");
+    ok(
+      fs.readFileSync(inter.sys, "utf8") === "partial-sys\n" &&
+        fs.readFileSync(inter.mic, "utf8") === "partial-mic\n",
+      "書き込み中の中間ファイルは無傷"
+    );
+    ok(!exists(out), "最終ファイルを作らない");
+    ok(exists(sp.json) && exists(sp.pid), "セッション JSON と pid が残る");
+    ok(api.inspectStopError(ctx, sessionId).kind === "still-recording", "still-recording と判定する");
+    ok(
+      api.restoreInProgressSessions(ctx).active.some((m) => m.id === sessionId),
+      "終了前に再起動したら録音中として復元する"
+    );
+  } finally {
+    fs.writeFileSync(gate, "");
+  }
+
+  for (let i = 0; i < 50 && api.isAlive(pid); i++) await new Promise((r) => setTimeout(r, 100));
+  ok(!api.isAlive(pid), "前提: 終了処理が終わりプロセスが消える");
+  ok(
+    api.restoreInProgressSessions(ctx).needsRemix.some((m) => m.id === sessionId),
+    "終了後に再起動したら復旧待ちになる"
+  );
+  const rev = await api.remix(ctx, { sessionId });
+  const text = exists(out) ? fs.readFileSync(out, "utf8") : "";
+  ok(rev.event === "remixed", `復旧できる（実際: ${rev.event}）`);
+  ok(text.includes("fake-sys") && text.includes("fake-mic"), "書き終わった両方の音声が揃う");
+}
+
+// ブラウザの録音 API を最小限のスタブに差し替えて、開始処理を通しで動かす。
+async function testWebTrackEndedWhileStarting() {
+  console.log("\n[20] Windows: 起動待ちの間に切れたトラックは録音開始の失敗にする");
+  const { ctx, recDir, paths } = makeCtx("web-start");
+  Object.assign(ctx.settings, { micNoiseGate: "off", sysNoiseGate: "off" });
+
+  const node = () => ({
+    gain: { value: 1 }, threshold: {}, knee: {}, ratio: {}, attack: {}, release: {},
+    fftSize: 256, frequencyBinCount: 128, stream: {},
+    connect() {}, disconnect() {}, getFloatTimeDomainData() {}, getByteTimeDomainData() {},
+  });
+  let track;
+  let ctxClosed;
+  let mode;
+  class FakeAudioContext {
+    state = "running";
+    currentTime = 0;
+    sampleRate = 48000;
+    async resume() {}
+    async close() { ctxClosed = true; }
+  }
+  for (const m of [
+    "createMediaStreamDestination", "createDynamicsCompressor", "createMediaStreamSource",
+    "createGain", "createAnalyser",
+  ]) FakeAudioContext.prototype[m] = node;
+  class FakeMediaRecorder {
+    static isTypeSupported() { return true; }
+    state = "inactive";
+    start() {
+      if (mode === "start-fails") throw new Error("start failed");
+      this.state = "recording";
+      setTimeout(() => {
+        if (mode === "track-ended") track.readyState = "ended";
+        this.onstart?.();
+      }, 10);
+    }
+    stop() { this.state = "inactive"; setTimeout(() => this.onstop?.(), 0); }
+  }
+  const stubs = {
+    AudioContext: FakeAudioContext,
+    MediaRecorder: FakeMediaRecorder,
+    MediaStream: class {},
+    navigator: {
+      mediaDevices: {
+        enumerateDevices: async () => [],
+        getUserMedia: async () => {
+          track = {
+            readyState: "live", released: false, label: "",
+            stop() { this.released = true; }, addEventListener() {}, getSettings: () => ({}),
+          };
+          return { getAudioTracks: () => [track], getTracks: () => [track] };
+        },
+      },
+    },
+  };
+  const originals = Object.keys(stubs).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  for (const [k, value] of Object.entries(stubs)) {
+    Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
+  }
+  const attempt = async (m) => {
+    mode = m;
+    ctxClosed = false;
+    let error = null;
+    let started = null;
+    let notified = 0;
+    try {
+      started = await api.startWebRecording(ctx, startOpts(recDir, "mic", m), () => notified++);
+    } catch (e) {
+      error = e;
+    }
+    return { error, started, notified, released: track.released, ctxClosed };
+  };
+  try {
+    const normal = await attempt("normal");
+    ok(normal.error === null, `前提: 切れていなければ開始できる（実際: ${normal.error?.message ?? "成功"}）`);
+    await normal.started?.recorder.stop();
+    const sessionsBefore = api.listSessions(paths).length;
+
+    const ended = await attempt("track-ended");
+    const failed = await attempt("start-fails"); // 既存の開始失敗（比較用）
+    ok(
+      ended.error?.name === "StartError" && ended.error.message.includes("切断"),
+      `StartError になる（実際: ${ended.error?.message}）`
+    );
+    ok(ended.released && ended.ctxClosed, "マイクと AudioContext を解放する");
+    ok(ended.notified === 0, "開始失敗なので予期しない終了の通知は出さない");
+    ok(api.listSessions(paths).length === sessionsBefore, "セッション JSON を残さない");
+    const left = (m) => fs.statSync(path.join(recDir, `${m}.m4a`), { throwIfNoEntry: false })?.size;
+    ok(
+      failed.error?.name === "StartError" && failed.released && left("track-ended") === left("start-fails"),
+      `作りかけのファイルの扱いは既存の開始失敗と同じ（実際: ${left("track-ended")} / ${left("start-fails")} バイト）`
+    );
+  } finally {
+    for (const [k, d] of originals) {
+      if (d) Object.defineProperty(globalThis, k, d);
+      else delete globalThis[k];
+    }
+  }
+}
+
+async function testKeepIntermediatesOnSameTitle() {
+  console.log("\n[19] 中間ファイルだけ残る録音と同じタイトルで録音しても上書きしない");
+  const { ctx, recDir } = makeCtx("same-title");
+  const first = path.join(recDir, "meeting.m4a");
+  const inter = api.intermediatePaths(first);
+  fs.writeFileSync(inter.sys, "precious-sys");
+  fs.writeFileSync(inter.mic, "precious-mic");
+
+  const { sessionId, out } = await api.startRecording(ctx, startOpts(recDir, "both", "meeting"));
+  const ev = await api.stopRecording(ctx, sessionId);
+  ok(out === path.join(recDir, "meeting-2.m4a"), `連番が進む（実際: ${path.basename(out)}）`);
+  ok(ev.event === "stopped" && exists(out), "2 本目は普通に保存できる");
+  ok(
+    fs.readFileSync(inter.sys, "utf8") === "precious-sys" &&
+      fs.readFileSync(inter.mic, "utf8") === "precious-mic",
+    "元の中間ファイルは無傷"
+  );
+
+  fs.writeFileSync(api.intermediatePaths(path.join(recDir, "solo.m4a")).mic, "m");
+  ok(
+    path.basename(api.resolveOutPath(recDir, "solo")) === "solo-2.m4a",
+    "片方の中間ファイルだけでも連番が進む"
+  );
+  ok(path.basename(api.resolveOutPath(recDir, "fresh")) === "fresh.m4a", "何も無ければ連番は付かない");
+}
+
+async function testWatcherFinalizeFailure() {
+  console.log("\n[18c] SessionWatcher: finalize が例外でも stop-error で onTerminal に届く");
+  const { ctx } = makeCtx("saving-fail");
+  const meta = {
+    id: api.newSessionId(), pid: 999999, platform: "darwin", source: "both", agc: "on",
+    out: undefined, // 壊れた meta（中間ファイルのパスを組み立てられず finalize が reject する）
+    bin: fakeBin, startedAt: Date.now(),
+  };
+  let rejected = false;
+  await api.finalizeSession(ctx, meta).catch(() => (rejected = true));
+  ok(rejected, "前提: この meta では finalizeSession が reject する");
+
+  const originalError = console.error;
+  console.error = () => {}; // 想定内のエラーログで結果を読みにくくしない
+  try {
+    const { ev, calls } = await runWatcherOnDeadSession(ctx, meta);
+    ok(ev.event === "stop-error", `event=stop-error（実際: ${ev.event}）`);
+    ok(ev.sessionId === meta.id && !!ev.message, "対象セッションと原因を伝える");
+    ok(calls.join(",") === "finalizing,terminal", `通知順（実際: ${calls.join(",")}）`);
+  } finally {
+    console.error = originalError;
+  }
+}
+
+// Windows のトラック切断など。実機なしで検証するため platform と recorder を差し替える。
+async function testWebUnexpectedEnd() {
+  console.log("\n[18d] Windows の予期しない終了: 保存開始 → 停止 → 終端の順に 1 回ずつ通知");
+  const { ctx, recDir, paths } = makeCtx("saving-web");
+  const run = async (getCtx, id, { onFinalizing = () => {}, rec } = {}) => {
+    const calls = [];
+    let ev = null;
+    const original = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { ...original, value: "win32" });
+    let backend;
+    try {
+      backend = api.createRecorderBackend({
+        getCtx,
+        notify: () => {},
+        onFinalizing: () => {
+          calls.push("finalizing");
+          onFinalizing();
+        },
+        onTerminal: (e) => {
+          calls.push("terminal");
+          ev = e;
+        },
+      });
+    } finally {
+      Object.defineProperty(process, "platform", original);
+    }
+    if (rec) return { calls, backend, terminal: () => ev };
+    backend.webRecorders.set(id, { stop: async () => void calls.push("stop") });
+    await Promise.all([backend.onUnexpectedEnd(id), backend.onUnexpectedEnd(id)]);
+    return { calls: calls.join(","), ev };
+  };
+
+  const id = api.newSessionId();
+  const out = path.join(recDir, "web1.m4a");
+  fs.writeFileSync(out, "recorded");
+  api.writeSessionMeta(paths, {
+    id, pid: process.pid, platform: "win32", source: "both", agc: "on",
+    out, bin: "", startedAt: Date.now(),
+  });
+  const good = await run(() => ctx, id);
+  ok(good.calls === "finalizing,stop,terminal", `通知順（実際: ${good.calls}）`);
+  ok(good.ev?.event === "stopped", `event=stopped（実際: ${good.ev?.event}）`);
+
+  const originalError = console.error;
+  console.error = () => {}; // 想定内のエラーログで結果を読みにくくしない
+  try {
+    const bad = await run(() => { throw new Error("ctx failed"); }, "web-bad");
+    ok(bad.calls === "finalizing,terminal", `停止が例外でも終端に届く（実際: ${bad.calls}）`);
+    ok(
+      bad.ev?.event === "stop-error" && bad.ev.message === "ctx failed",
+      `event=stop-error（実際: ${bad.ev?.event}）`
+    );
+  } finally {
+    console.error = originalError;
+  }
+
+  const notifyFailed = await muteErrors(() =>
+    run(() => ctx, "web-notify", { onFinalizing: () => { throw new Error("ui failed"); } })
+  );
+  ok(
+    notifyFailed.calls === "finalizing,stop,terminal",
+    `保存開始の通知が例外でも停止して終端に届く（実際: ${notifyFailed.calls}）`
+  );
+
+  // 切断の瞬間に「保存中」を通知し、終端は書き切りが終わってから届く
+  const id2 = api.newSessionId();
+  api.writeSessionMeta(paths, {
+    id: id2, pid: process.pid, platform: "win32", source: "both", agc: "on",
+    out, bin: "", startedAt: Date.now(),
+  });
+  const live = await run(() => ctx, id2, { rec: true });
+  const cut = new api.WebRecorder({
+    out, source: "both", onTerminated: () => void live.backend.onUnexpectedEnd(id2),
+  });
+  let flushed;
+  cut.writeChain = new Promise((r) => (flushed = r));
+  live.backend.webRecorders.set(id2, cut);
+  cut.handleUnexpectedEnd();
+  ok(live.calls.join(",") === "finalizing", `書き切りを待たずに保存開始を通知（実際: ${live.calls.join(",")}）`);
+  await new Promise((r) => setTimeout(r, 50));
+  ok(live.calls.join(",") === "finalizing", "書き切り中は終端に届かない");
+  flushed();
+  await new Promise((r) => setTimeout(r, 50));
+  ok(
+    live.calls.join(",") === "finalizing,terminal" && live.terminal()?.event === "stopped",
+    `書き切り後に 1 回だけ終端に届く（実際: ${live.calls.join(",")}）`
+  );
+
+  // 受け手が知らない録音（起動途中など）でも、自分でファイルを閉じる
+  let closed = 0;
+  const orphan = new api.WebRecorder({ out, source: "both", onTerminated: () => {} });
+  orphan.fileStream = { end: (cb) => { closed++; cb(); } };
+  orphan.handleUnexpectedEnd();
+  await new Promise((r) => setTimeout(r, 50));
+  ok(closed === 1, "受け手が stop を呼ばなくてもファイルを閉じる");
+
+  // 切断による書き切りの最中に停止が重なっても、ファイルが閉じるまで完了しない
+  const rec = new api.WebRecorder({ out, source: "both" });
+  let release;
+  rec.writeChain = new Promise((r) => (release = r));
+  const first = rec.stop();
+  let secondDone = false;
+  const second = rec.stop().then((r) => ((secondDone = true), r));
+  await new Promise((r) => setTimeout(r, 50));
+  ok(!secondDone, "書き切り中の 2 回目の stop は完了扱いにならない");
+  release();
+  const [a, b] = await Promise.all([first, second]);
+  ok(a.bytes === b.bytes && b.bytes > 0, "2 回とも同じ確定バイト数を返す");
+}
+
+// ====================================================================
 try {
   testWinBlockDetection();
   testLevelMode();
+  testSavingSessions();
   testWebAgcCore();
   testWebNormalizerCore();
   testWebGateCore();
@@ -683,6 +1127,14 @@ try {
   await testStartError();
   await testRestoreClassify();
   await testWatcherExternalStop();
+  await testWatcherNotifiesFinalizing();
+  await testWatcherFinalizeFailure();
+  await testWatcherSurvivesNotifyFailure();
+  await testStopErrorRecovery();
+  await testStopTimeoutKeepsRecording();
+  await testKeepIntermediatesOnSameTitle();
+  await testWebTrackEndedWhileStarting();
+  await testWebUnexpectedEnd();
   await testSingleNormalizeWhenAgcOff();
   await testSingleNormalizeWhenAgcOn();
   await testNormalizeUnchangedKeepsOriginal();

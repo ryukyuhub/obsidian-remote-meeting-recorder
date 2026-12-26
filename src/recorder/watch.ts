@@ -2,14 +2,14 @@ import type { RecorderContext } from "../context";
 import type { SessionMeta, TerminalEvent } from "../types";
 import { sessionPaths } from "../state/paths";
 import { isAlive } from "./spawn";
-import { finalizeSession, statusHasStopped } from "./stop";
+import { finalizeSession, statusHasStopped, stopErrorEvent } from "./stop";
 
 export type TickHandler = (elapsedSec: number) => void;
 export type TerminalHandler = (ev: TerminalEvent) => void;
 
 /**
  * セッション監視（設計書 §7）。1 秒 tick で elapsed を通知、3 tick 毎に
- * liveness + status を確認し、stopped 検出 or pid 死亡で finalize → onTerminal。
+ * liveness + status を確認し、stopped 検出 or pid 死亡で onFinalizing → finalize → onTerminal。
  * 明示停止・蓋閉じ・クラッシュの全経路をここへ集約する。
  * fs.watch ではなく poll（sleep/wake をまたぐ append に強い・elapsed 時計にも必要）。
  */
@@ -22,7 +22,9 @@ export class SessionWatcher {
     private ctx: RecorderContext,
     public meta: SessionMeta,
     private onTick: TickHandler,
-    private onTerminal: TerminalHandler
+    private onTerminal: TerminalHandler,
+    /** finalize（結合・書き出し）に入る直前に 1 回だけ呼ぶ。「保存中」表示の起点。 */
+    private onFinalizing?: () => void
   ) {}
 
   start(): void {
@@ -61,7 +63,19 @@ export class SessionWatcher {
     if ((stopped || dead) && !this.finalizing) {
       this.finalizing = true;
       this.stop();
-      const ev = await finalizeSession(this.ctx, this.meta);
+      try {
+        this.onFinalizing?.();
+      } catch (e) {
+        // 表示側の失敗で保存を止めない
+        console.error("[remote-meeting-recorder] 保存開始の通知に失敗", e);
+      }
+      let ev: TerminalEvent;
+      try {
+        ev = await finalizeSession(this.ctx, this.meta);
+      } catch (e) {
+        console.error("[remote-meeting-recorder] 保存処理に失敗", e);
+        ev = stopErrorEvent(this.meta.id, e);
+      }
       this.onTerminal(ev);
     }
   }

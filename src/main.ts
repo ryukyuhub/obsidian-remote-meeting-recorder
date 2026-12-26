@@ -26,9 +26,16 @@ import type {
 import { StartError, type StartResult } from "./recorder/start";
 import { createRecorderBackend, type RecorderBackend } from "./recorder/backend";
 import { remix } from "./recorder/mix";
-import { restoreInProgressSessions, toPendingRecovery } from "./recorder/restore";
+import {
+  inspectStopError,
+  restoreInProgressSessions,
+  toPendingRecovery,
+  type StopErrorState,
+} from "./recorder/restore";
 import { describePendingRecovery, pickPendingRecovery } from "./ui/RecoveryPicker";
 import { SessionWatcher } from "./recorder/watch";
+import { stopErrorEvent } from "./recorder/stop";
+import { SavingSessions } from "./recorder/savingSessions";
 import { insertEmbed, computeVaultRelative } from "./ui/embed";
 import type { MicDevice } from "./recorder/devices";
 import { linkToDailyNote } from "./ui/dailyNote";
@@ -54,6 +61,14 @@ export interface ActiveRecordingInfo {
   label?: string;
 }
 
+/** 前面録音が保存中のときの表示情報（録音ビューが描画に使う）。 */
+export interface ActiveSavingInfo {
+  /** 保存開始からの経過秒 */
+  elapsedSec: number;
+  /** 確定した録音時間（秒）＝保存開始時刻 − 録音開始時刻 */
+  recordedSec: number;
+}
+
 /** セッションメタから前面録音情報を組み立てる（起動時・復元時で共通）。 */
 function toActiveRecordingInfo(meta: SessionMeta): ActiveRecordingInfo {
   return {
@@ -64,6 +79,18 @@ function toActiveRecordingInfo(meta: SessionMeta): ActiveRecordingInfo {
     startedAt: meta.startedAt,
     label: meta.label,
   };
+}
+
+/**
+ * UI 更新を例外から守って実行する。表示の失敗で録音の停止・保存・終端処理を止めないため、
+ * それらの途中で行う UI 処理は 1 つずつこれで包む（1 つの失敗が他へ波及しない）。
+ */
+function safeUi(label: string, fn: () => void): void {
+  try {
+    fn();
+  } catch (e) {
+    console.error(`[remote-meeting-recorder] UI 更新に失敗（${label}）`, e);
+  }
 }
 
 /** 行から音声埋め込み `![[linktext]]` の linktext（`|`/`#` より前）を取り出す。無ければ null。 */
@@ -97,6 +124,11 @@ export default class RemoteMeetingRecorderPlugin extends Plugin {
   private watchers = new Map<string, SessionWatcher>();
   private embedTargets = new Map<string, TFile | null>();
   private handledTerminals = new Set<string>();
+  // 保存中（停止〜書き出し完了）のセッション（Issue #11）。activeRecording は終端まで
+  // 非 null のままなので、「録音中」と「保存中」はここを見て区別する。
+  private savingSessions = new SavingSessions();
+  private savingNotices = new Map<string, Notice>();
+  private savingTimer: number | null = null;
   // 開いている録音ビュー（split 等で複数あり得るので Set で全件に通知する）
   private recordingViews = new Set<RecordingView>();
   // 復旧待ち（保存が完了しなかった録音）。単一スロットだと 2 件目以降が
@@ -116,6 +148,7 @@ export default class RemoteMeetingRecorderPlugin extends Plugin {
     this.backend = createRecorderBackend({
       getCtx: () => this.buildContext(),
       notify: (message) => new Notice(message, NOTICE_LONG_MS),
+      onFinalizing: (id) => this.beginSaving(id),
       onTerminal: (ev, id) => this.handleTerminal(ev, id),
     });
 
@@ -249,6 +282,10 @@ export default class RemoteMeetingRecorderPlugin extends Plugin {
     // macOS: 録音は殺さない。watcher の interval を止めるだけ（設計書 §6-7）。
     for (const w of this.watchers.values()) w.stop();
     this.watchers.clear();
+    this.savingSessions.clear();
+    this.stopSavingTimer();
+    for (const n of this.savingNotices.values()) n.hide();
+    this.savingNotices.clear();
     // バックエンドの後始末（macOS=表示系のみ / Windows=graceful 停止でファイル確定）。
     this.backend.dispose();
     // ミニ窓は残すとゾンビ化するので確実に破棄（表示専用・録音には非影響）
@@ -425,7 +462,8 @@ export default class RemoteMeetingRecorderPlugin extends Plugin {
       ctx,
       meta,
       (elapsed) => this.onTick(meta.id, elapsed),
-      (ev) => this.handleTerminal(ev, meta.id)
+      (ev) => this.handleTerminal(ev, meta.id),
+      () => this.beginSaving(meta.id)
     );
     this.watchers.set(meta.id, watcher);
     watcher.start();
@@ -433,8 +471,9 @@ export default class RemoteMeetingRecorderPlugin extends Plugin {
 
   private onTick(sessionId: string, elapsedSec: number): void {
     if (this.activeRecording?.sessionId !== sessionId) return;
-    for (const v of this.recordingViews) v.setElapsed(elapsedSec);
-    this.controlWindow?.tick(elapsedSec);
+    // ここで throw すると watcher の終了検知まで進めなくなる
+    for (const v of this.recordingViews) safeUi("経過時間", () => v.setElapsed(elapsedSec));
+    safeUi("ミニ窓", () => this.controlWindow?.tick(elapsedSec));
   }
 
   async stopActiveRecording(): Promise<void> {
@@ -443,26 +482,127 @@ export default class RemoteMeetingRecorderPlugin extends Plugin {
   }
 
   private async stopViaCommand(): Promise<void> {
-    if (!this.activeRecording && this.watchers.size === 0) {
+    if (!this.activeRecording && this.watchers.size === 0 && this.savingSessions.size === 0) {
       new Notice("録音中のセッションはありません。");
       return;
     }
-    const id = this.activeRecording?.sessionId ?? this.watchers.keys().next().value;
-    if (id) await this.stopSession(id);
+    // 前面録音が無ければ、まだ保存に入っていない背景セッションを対象にする
+    const id =
+      this.activeRecording?.sessionId ??
+      [...this.watchers.keys()].find((k) => !this.savingSessions.has(k));
+    if (!id || this.savingSessions.has(id)) {
+      new Notice("録音を保存中です。完了までお待ちください。");
+      return;
+    }
+    await this.stopSession(id);
   }
 
   private async stopSession(id: string): Promise<void> {
-    // watcher を止めてから明示停止（二重 finalize/通知を防ぐ・finalize は冪等）
-    this.watchers.get(id)?.stop();
-    this.watchers.delete(id);
-    const ev = await this.backend.stop(id);
+    // 保存中の再停止は無視する（ビュー・ミニ窓・コマンドの全経路がここを通る）。
+    // Windows では 2 回目の backend.stop が recorder なしで走り、書き込み途中で終端扱いになる。
+    if (!this.beginSaving(id)) return;
+    this.watchers.delete(id); // interval は beginSaving が停止済み
+    let ev: TerminalEvent;
+    try {
+      ev = await this.backend.stop(id);
+    } catch (e) {
+      console.error("[remote-meeting-recorder] 停止処理に失敗", e);
+      ev = stopErrorEvent(id, e);
+    }
     this.handleTerminal(ev, id);
+  }
+
+  // ================================================================
+  // 保存中の表示（停止〜結合・書き出し完了・Issue #11）
+  // ================================================================
+  /** 前面録音が保存中なら表示情報を返す。録音中・待機中は null。 */
+  getActiveSaving(): ActiveSavingInfo | null {
+    const active = this.activeRecording;
+    if (!active) return null;
+    const savingFrom = this.savingSessions.startTimeOf(active.sessionId);
+    if (savingFrom == null) return null;
+    return {
+      elapsedSec: this.savingSessions.elapsedSec(active.sessionId),
+      recordedSec: Math.max(0, (savingFrom - active.startedAt) / 1000),
+    };
+  }
+
+  /**
+   * セッションを「保存中」にして各 UI へ反映する。既に保存中なら何もせず false。
+   * 入口は 3 つ: 明示停止（stopSession）／watcher が外部停止・プロセス死亡を検出したとき／
+   * Windows のトラック切断など予期しない終了（backend の onFinalizing）。
+   * 表示の更新に失敗しても、停止・保存へ進めるよう必ず true を返す。
+   */
+  private beginSaving(id: string): boolean {
+    if (!this.savingSessions.begin(id)) return false;
+    // tick を止める（確定した録音時間の表示を経過時間で上書きさせない・二重 finalize を防ぐ）。
+    // meta は handleTerminal が使うので、ここでは Map から外さない。
+    this.watchers.get(id)?.stop();
+
+    if (this.activeRecording?.sessionId === id) {
+      // 録音はもう終わるので表示用タップと無音ウォッチを先に止める
+      // （保存中にマイクが使用中のまま残る・無音警告が誤って出るのを防ぐ）。
+      safeUi("表示用タップの停止", () => this.backend.detachSession());
+      for (const v of this.recordingViews) safeUi("録音ビュー", () => v.onSaving());
+    }
+    safeUi("保存開始の通知", () => {
+      this.savingNotices.set(
+        id,
+        new Notice("録音を保存しています（長時間録音では時間がかかります）", NOTICE_LONG_MS)
+      );
+    });
+    if (this.savingTimer == null) {
+      this.savingTimer = window.setInterval(() => this.refreshSavingUi(), 1000);
+    }
+    this.refreshSavingUi();
+    return true;
+  }
+
+  /** 「保存中」を解除する。handleTerminal からのみ呼ぶ（保存中でなければ何もしない）。 */
+  private endSaving(id: string): void {
+    if (!this.savingSessions.end(id)) return;
+    safeUi("保存開始の通知", () => this.savingNotices.get(id)?.hide());
+    this.savingNotices.delete(id);
+    if (this.savingSessions.size === 0) this.stopSavingTimer();
+    this.refreshStatusBar();
+  }
+
+  private stopSavingTimer(): void {
+    if (this.savingTimer == null) return;
+    window.clearInterval(this.savingTimer);
+    this.savingTimer = null;
+  }
+
+  /** 保存の経過秒をステータスバー・録音ビュー・ミニ窓へ配る（毎秒）。 */
+  private refreshSavingUi(): void {
+    this.refreshStatusBar();
+    const saving = this.getActiveSaving();
+    if (!saving) return;
+    for (const v of this.recordingViews) {
+      safeUi("録音ビュー", () => v.setSavingElapsed(saving.elapsedSec));
+    }
+    safeUi("ミニ窓", () => this.controlWindow?.setSaving(saving.elapsedSec));
+  }
+
+  /** ステータスバーの表示を決める唯一の場所。優先順位は 保存中 ＞ 復旧待ち警告 ＞ 非表示。 */
+  private refreshStatusBar(): void {
+    safeUi("ステータスバー", () => {
+      if (this.savingSessions.size > 0) {
+        this.statusBar.setSaving(this.savingSessions.longestElapsedSec());
+      } else if (this.pendingRecoveries.length > 0) {
+        this.statusBar.setWarning(this.pendingRecoveries.length);
+      } else {
+        this.statusBar.clear();
+      }
+    });
   }
 
   // ================================================================
   // 終端イベント処理（明示停止・外部停止の合流点）
   // ================================================================
   private handleTerminal(ev: TerminalEvent, sessionId: string): void {
+    // 処理済みセッションの終端でも「保存中」は必ず消す（早期 return より前に置く）。
+    this.endSaving(sessionId);
     if (this.handledTerminals.has(sessionId)) return;
     this.handledTerminals.add(sessionId);
 
@@ -475,8 +615,8 @@ export default class RemoteMeetingRecorderPlugin extends Plugin {
     const wasActive = this.activeRecording?.sessionId === sessionId;
     if (wasActive) {
       this.activeRecording = null;
-      this.backend.detachSession();
-      this.controlWindow?.close();
+      safeUi("表示用タップの停止", () => this.backend.detachSession());
+      safeUi("ミニ窓", () => this.controlWindow?.close());
     }
 
     switch (ev.event) {
@@ -503,21 +643,55 @@ export default class RemoteMeetingRecorderPlugin extends Plugin {
         new Notice(`⚠ 復旧できませんでした: ${ev.message ?? ""}`, NOTICE_LONG_MS);
         break;
       case "stop-error":
-        new Notice(`停止に失敗しました: ${ev.message ?? ""}`, NOTICE_ERROR_MS);
+        this.handleStopError(ev, sessionId);
         break;
       case "start-error":
         new Notice(`起動に失敗しました: ${ev.message ?? ""}`, NOTICE_ERROR_MS);
         break;
     }
 
-    for (const v of this.recordingViews) v.onTerminal();
+    for (const v of this.recordingViews) safeUi("録音ビュー", () => v.onTerminal());
     // 復旧完了したら handled をクリア（次の同一 id 再利用は無いが念のため保持しない）
     if (ev.event === "remixed") this.handledTerminals.delete(sessionId);
   }
 
+  /** 停止・保存処理が例外で終わったとき: 音声が残っていれば復旧へ誘導し、原因も伝える。 */
+  private handleStopError(ev: TerminalEvent, sessionId: string): void {
+    const cause = ev.message ?? "";
+    let state: StopErrorState = { kind: "none" };
+    try {
+      state = inspectStopError(this.buildContext(), sessionId);
+    } catch (e) {
+      // 停止に失敗した原因（設定の読み取り等）で判定もできない場合。原因の通知だけは必ず出す。
+      console.error("[remote-meeting-recorder] 停止失敗後の状態を確認できません", e);
+    }
+    switch (state.kind) {
+      case "recoverable":
+        this.addPendingRecovery(sessionId, state.meta);
+        this.notifyRecoveryNeeded(
+          `録音の保存中にエラーが発生しました（${cause}）。音声は残っているので復旧できます。`
+        );
+        break;
+      case "still-recording":
+        // 書き込み中のファイルを触らないよう、ここでは復旧へ誘導しない。再起動時の復元が、
+        // 終了済みなら復旧待ち・まだ動いていれば録音中（停止し直せる）に振り分ける。
+        new Notice(
+          `⚠ 録音の終了処理がまだ終わっていません（${cause}）。` +
+            "しばらく待ってから Obsidian を再起動すると復旧できます。",
+          NOTICE_LONG_MS
+        );
+        break;
+      case "none":
+        new Notice(`停止に失敗しました: ${cause}`, NOTICE_ERROR_MS);
+        break;
+    }
+  }
+
   /** 保存成功（stopped/remixed）: 埋め込み・外部フック・自動文字起こし。 */
   private finalizeSaved(ev: TerminalEvent, sessionId: string): void {
-    new Notice(`録音を保存しました${ev.durationSec ? `（${ev.durationSec}秒）` : ""}`);
+    safeUi("保存完了の通知", () => {
+      new Notice(`録音を保存しました${ev.durationSec ? `（${ev.durationSec}秒）` : ""}`);
+    });
     // 埋め込み先ノートは maybeInsertEmbed が消費するので先に控える（文字起こしの追記先）
     const embedTarget = this.embedTargets.get(sessionId) ?? null;
     void this.maybeInsertEmbed(ev, sessionId);
@@ -604,6 +778,8 @@ export default class RemoteMeetingRecorderPlugin extends Plugin {
 
   private maybeOpenControlWindow(): void {
     if (!this.settings.enableControlWindow || !this.activeRecording) return;
+    // 保存中に設定をオンにされても、録音中 UI（停止ボタン・メーター）の窓は開かない
+    if (this.getActiveSaving()) return;
     if (!this.controlWindow) this.controlWindow = new ControlWindowManager();
     const accent =
       getComputedStyle(activeDocument.body).getPropertyValue("--interactive-accent").trim() ||
@@ -650,12 +826,8 @@ export default class RemoteMeetingRecorderPlugin extends Plugin {
 
   /** ステータスバーと録音ビューへ復旧待ちの件数を反映。 */
   private refreshRecoveryUi(): void {
-    if (this.pendingRecoveries.length > 0) {
-      this.statusBar.setWarning(this.pendingRecoveries.length);
-    } else {
-      this.statusBar.clear();
-    }
-    for (const v of this.recordingViews) v.refresh();
+    this.refreshStatusBar();
+    for (const v of this.recordingViews) safeUi("録音ビュー", () => v.refresh());
   }
 
   /**
@@ -700,7 +872,19 @@ export default class RemoteMeetingRecorderPlugin extends Plugin {
     const ctx = this.buildContext();
     // handled 済みでも復旧はやり直せるよう解除
     this.handledTerminals.delete(target.sessionId);
-    const ev = await remix(ctx, { sessionId: target.sessionId });
+    let ev: TerminalEvent;
+    try {
+      ev = await remix(ctx, { sessionId: target.sessionId });
+    } catch (e) {
+      // 保存先に書き込めない等の原因が残っている。音声は無事なので復旧待ちのまま再試行できる。
+      console.error("[remote-meeting-recorder] 復旧処理に失敗", e);
+      ev = {
+        event: "remix-error",
+        sessionId: target.sessionId,
+        message: e instanceof Error ? e.message : String(e),
+        recoverable: true,
+      };
+    }
     this.handleTerminal(ev, target.sessionId);
   }
 

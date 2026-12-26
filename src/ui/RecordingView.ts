@@ -1,5 +1,6 @@
 import { ItemView, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian";
 import type RemoteMeetingRecorderPlugin from "../main";
+import type { ActiveSavingInfo } from "../main";
 import type { RecorderSource } from "../types";
 import type { MicDevice } from "../recorder/devices";
 import {
@@ -64,6 +65,7 @@ export class RecordingView extends ItemView {
 
   // DOM 参照
   private timerEl: HTMLElement | null = null;
+  private savingEl: HTMLElement | null = null; // 「保存中… N 秒」（保存中だけ存在）
   private waveWrapEl: HTMLElement | null = null;
 
   // 「詳細設定」セクションの開閉（再描画をまたいで保つ・既定は閉じる）
@@ -108,7 +110,8 @@ export class RecordingView extends ItemView {
     } catch {
       // 取得失敗は「既定」のみで続行
     }
-    // 録音中にビューを開き直したらメーターを復帰（buildWaveArea が canvas を用意済み）
+    // 録音中にビューを開き直したらメーターを復帰（buildWaveArea が canvas を用意済み。
+    // 保存中は canvas を作らないので波形は再開しない）
     if (this.plugin.activeRecording && this.meterCanvases.length) {
       this.startWaveform();
     }
@@ -156,6 +159,17 @@ export class RecordingView extends ItemView {
     if (this.timerEl) this.timerEl.setText(formatElapsed(sec));
   }
 
+  /** 外部から呼ばれる: 保存中に入ったので波形を止め、保存中の表示へ切り替える。 */
+  onSaving(): void {
+    this.stopWaveform();
+    this.render();
+  }
+
+  /** 外部から呼ばれる（保存中・毎秒）: 経過秒だけを書き換える（全体は再描画しない）。 */
+  setSavingElapsed(sec: number): void {
+    this.savingEl?.setText(savingText(sec));
+  }
+
   /** 終端イベント受信: 波形停止 + 再描画。 */
   onTerminal(): void {
     this.stopWaveform();
@@ -174,7 +188,9 @@ export class RecordingView extends ItemView {
     root.addClass("rmr-view");
     const shell = root.createDiv({ cls: "rmr-shell" });
 
+    // 保存中も active は非 null（設定のロックは録音中と同じ扱い）
     const active = this.plugin.activeRecording;
+    const saving = this.plugin.getActiveSaving();
 
     // --- 復旧バナー（保存が完了しなかった録音がある間ずっと出す） ---
     this.buildRecoveryBanner(shell);
@@ -195,18 +211,37 @@ export class RecordingView extends ItemView {
     // --- 波形 / 経過 / トランスポート（録音操作のかたまり） ---
     const deck = shell.createDiv({ cls: "rmr-deck" });
     this.waveWrapEl = deck.createDiv({ cls: "rmr-wave" });
-    this.timerEl = deck.createDiv({ cls: "rmr-timer", text: "0:00" });
-    this.buildWaveArea(active != null);
+    // 保存中は tick が来ないので、確定した録音時間をここで出す
+    this.timerEl = deck.createDiv({
+      cls: "rmr-timer",
+      text: formatElapsed(saving?.recordedSec ?? 0),
+    });
+    this.buildWaveArea(saving);
 
     const transport = deck.createDiv({ cls: "rmr-transport" });
     this.addTransportButton(transport, "rmr-btn-rec", "circle", " 録音", this.recording, () =>
       void this.onRecord()
     );
-    this.addTransportButton(transport, "rmr-btn-stop", "square", " 停止", !this.recording, () =>
-      void this.onStop()
-    );
+    if (saving) {
+      const btn = transport.createEl("button", { cls: "rmr-btn rmr-btn-stop rmr-btn-saving" });
+      btn.createSpan({ cls: "rmr-spinner" });
+      btn.createSpan({ text: "保存中…" });
+      btn.disabled = true;
+    } else {
+      this.addTransportButton(transport, "rmr-btn-stop", "square", " 停止", !this.recording, () =>
+        void this.onStop()
+      );
+    }
 
-    if (active) {
+    if (active && saving) {
+      // 停止後の結合（mix）があるのは macOS の both だけ（Windows は録音しながら混ぜている）
+      const mixes = active.source === "both" && process.platform !== "win32";
+      const work = mixes ? "結合・書き出し中" : "書き出し中";
+      deck.createDiv({
+        cls: "rmr-recording-note",
+        text: `保存中（${work}）— 完了までお待ちください`,
+      });
+    } else if (active) {
       deck.createDiv({
         cls: "rmr-recording-note",
         text: `録音中（${sourceLabel(active.source)}）— 設定は停止までロックされます`,
@@ -294,13 +329,16 @@ export class RecordingView extends ItemView {
     return ["mic"];
   }
 
-  private buildWaveArea(isRecording: boolean): void {
+  private buildWaveArea(saving: ActiveSavingInfo | null): void {
     const wrap = this.waveWrapEl;
     if (!wrap) return;
     wrap.empty();
     this.meterCanvases = [];
+    this.savingEl = null;
     const active = this.plugin.activeRecording;
-    if (isRecording && active) {
+    if (saving) {
+      this.savingEl = wrap.createDiv({ cls: "rmr-wave-msg", text: savingText(saving.elapsedSec) });
+    } else if (active) {
       // ソースごとに「ラベル＋メーター」を1行ずつ（system メーターも sysrec の RMS で表示）。
       for (const src of this.meterSourcesFor(active.source)) {
         const meter = wrap.createDiv({ cls: "rmr-meter" });
@@ -639,9 +677,8 @@ export class RecordingView extends ItemView {
 
   private async onStop(): Promise<void> {
     if (!this.recording) return;
-    this.stopWaveform();
+    // 保存中・終端時の表示の切り替えは、プラグインからの onSaving / onTerminal で行う
     await this.plugin.stopActiveRecording();
-    this.render();
   }
 
   /** 各ソースのメーターに、plugin.getSourceLevels() のソース別レベルを流して描く。 */
@@ -673,6 +710,11 @@ function sourceLabel(src: RecorderSource): string {
     case "both":
       return "両方";
   }
+}
+
+/** 波形エリアに出す保存中の文言。 */
+function savingText(sec: number): string {
+  return `保存中… ${sec} 秒`;
 }
 
 /** ゲイン(dB)の表示（+付き・0dB も明示）。 */

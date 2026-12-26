@@ -1,6 +1,7 @@
 /**
  * ステータスバー制御（設計書 §9.4）。
- * 録音中の常時表示は行わず、mix 失敗（remix 待ち）の警告表示のみに使う。
+ * 録音中の常時表示は行わず、「保存中」と「復旧待ちの録音がある」の 2 つだけを出す。
+ * どちらを出すか（優先順位）は呼び出し側（main.ts の refreshStatusBar）が決める。
  * クリックで録音ビューを開く。
  */
 export class StatusBarController {
@@ -18,6 +19,13 @@ export class StatusBarController {
     this.onClick = handler;
   }
 
+  /** 録音の保存中（停止〜書き出し完了）の表示。毎秒呼んで経過秒を進める。 */
+  setSaving(elapsedSec: number): void {
+    this.el.setText(`⏳ 録音を保存中… ${elapsedSec} 秒`);
+    this.el.removeClass("rmr-statusbar-warning");
+    this.el.removeClass("rmr-hidden");
+  }
+
   /** 保存が完了していない録音がある旨の表示（クリックで録音ビューへ）。 */
   setWarning(count: number): void {
     this.el.setText(`⚠ 未保存の録音 ${count} 件`);
@@ -25,7 +33,7 @@ export class StatusBarController {
     this.el.removeClass("rmr-hidden");
   }
 
-  /** 非表示（録音していない）。 */
+  /** 非表示（保存中でも復旧待ちでもない）。 */
   clear(): void {
     this.el.setText("");
     this.el.removeClass("rmr-statusbar-warning");

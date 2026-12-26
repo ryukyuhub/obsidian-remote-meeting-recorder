@@ -9,6 +9,8 @@
  *
  * 縦型ピル: 上段（録音ドット＋経過＋停止）＋ ソース行（ラベル＋フェーダー＋メーター）。
  * source=both は system/mic の 2 行、単体は 1 行。手動ミキサー時のみフェーダーを出す。
+ * 保存中はスピナー＋「保存中… m:ss」だけにする（停止ボタンとソース行は隠す）。
+ * 窓の幅は controlWindow.ts が決める（手動 300px / それ以外 220px）。
  */
 export const CONTROL_WINDOW_HTML = `<!doctype html>
 <html>
@@ -44,10 +46,19 @@ export const CONTROL_WINDOW_HTML = `<!doctype html>
         width: 10px; height: 10px; border-radius: 50%;
         background: #e5484d; animation: pulse 1.4s infinite; flex-shrink: 0;
       }
+      #pill.saving #dot {
+        width: 12px; height: 12px; background: transparent;
+        border: 2px solid rgba(255, 255, 255, 0.25); border-top-color: #fff;
+        animation: spin 0.9s linear infinite;
+      }
+      #pill.saving #top { justify-content: center; }
+      #pill.saving #spacer, #pill.saving #stop, #pill.saving #rows { display: none; }
+      @keyframes spin { to { transform: rotate(360deg); } }
       @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
       #timer {
         color: #fff; font-variant-numeric: tabular-nums;
         font-size: 15px; font-weight: 600; min-width: 46px;
+        white-space: nowrap;
       }
       #spacer { flex: 1; }
       #stop {
@@ -67,7 +78,7 @@ export const CONTROL_WINDOW_HTML = `<!doctype html>
         flex: 0 0 28px; text-align: right; color: #9a9aa4;
         font-size: 10px; font-variant-numeric: tabular-nums;
       }
-      .smeter { flex: 0 0 78px; height: 20px; }
+      .smeter { flex: 0 0 56px; height: 20px; }
       .smeter.wide { flex: 1; } /* Auto モード（フェーダー無し）はメーターを広く */
     </style>
   </head>
@@ -83,6 +94,7 @@ export const CONTROL_WINDOW_HTML = `<!doctype html>
     </div>
     <script>
       const { ipcRenderer } = require("electron");
+      const pillEl = document.getElementById("pill");
       const timerEl = document.getElementById("timer");
       const rowsEl = document.getElementById("rows");
       document.getElementById("stop").addEventListener("click", () => ipcRenderer.send("rmr:stop"));
@@ -110,6 +122,10 @@ export const CONTROL_WINDOW_HTML = `<!doctype html>
         if (v && typeof v.mic === "number") levels.mic = v.mic;
       });
       ipcRenderer.on("rmr:tick", (_e, sec) => { timerEl.textContent = fmt(sec); });
+      ipcRenderer.on("rmr:saving", (_e, sec) => {
+        pillEl.classList.add("saving");
+        timerEl.textContent = "保存中… " + fmt(sec);
+      });
 
       const BARS = 20;
 
@@ -177,7 +193,8 @@ export const CONTROL_WINDOW_HTML = `<!doctype html>
           const shaped = Math.min(1, Math.pow(level, 0.5) + Math.random() * 0.02);
           meter.bars.push(shaped);
           if (meter.bars.length > BARS) meter.bars.shift();
-          const gap = 2 * dpr, bw = (w - gap * (BARS - 1)) / BARS, mid = h / 2;
+          // 手動時の細いメーターでは隙間も詰めてバーの太さを保つ
+          const gap = (canvas.clientWidth < 80 ? 1 : 2) * dpr, bw = (w - gap * (BARS - 1)) / BARS, mid = h / 2;
           for (let i = 0; i < meter.bars.length; i++) {
             const v = meter.bars[i];
             const bh = Math.max(2 * dpr, v * h * 0.92);

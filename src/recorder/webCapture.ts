@@ -220,7 +220,7 @@ export class WebRecorder {
   private writeError: Error | null = null;
   private started = false;
   private stopped = false;
-  private finalBytes = 0;
+  private stopPromise: Promise<{ bytes: number }> | null = null;
 
   constructor(o: WebRecorderOptions) {
     this.out = o.out;
@@ -397,6 +397,14 @@ export class WebRecorder {
         reject(e instanceof Error ? e : new Error(String(e)));
       }
     });
+    // 起動待ちの間に録音エラーで止まっていたら失敗にする（この時点では受け手がまだこの録音を
+    // 知らず終了通知が届かないので、続行すると止まった録音が「録音中」に見えてしまう）。
+    if (this.stopped) throw new Error("録音の開始直後に録音処理が停止しました");
+    // 切断の監視（ended）はこの後で登録するので、それまでに切れたトラックはここで見つける。
+    const tracks = [this.systemStream, this.micStream].flatMap((s) => s?.getAudioTracks() ?? []);
+    if (tracks.some((t) => t.readyState === "ended")) {
+      throw new Error("録音の開始中に音声の入力が切断されました");
+    }
     this.started = true;
 
     // 録音中に suspended へ落ちる（ウィンドウの隠蔽・出力デバイス切替など）と、そこから先が
@@ -420,9 +428,17 @@ export class WebRecorder {
     this.micStream?.getAudioTracks().forEach((t) => t.addEventListener("ended", onEnded));
   }
 
-  /** graceful finalize（冪等）。最終チャンクを書き切ってファイルを閉じ、確定バイト数を返す。 */
-  async stop(): Promise<{ bytes: number }> {
-    if (this.stopped) return { bytes: this.finalBytes };
+  /**
+   * graceful finalize（冪等）。最終チャンクを書き切ってファイルを閉じ、確定バイト数を返す。
+   * 処理中に再度呼ばれたら同じ Promise を返す（トラック切断の書き切り中に停止を押されても、
+   * ファイルが閉じる前に完了扱いにしない）。
+   */
+  stop(): Promise<{ bytes: number }> {
+    this.stopPromise ??= this.doStop();
+    return this.stopPromise;
+  }
+
+  private async doStop(): Promise<{ bytes: number }> {
     this.stopped = true;
     if (this.silenceTimer != null) {
       window.clearTimeout(this.silenceTimer);
@@ -468,8 +484,7 @@ export class WebRecorder {
     }
     this.audioCtx = null;
 
-    this.finalBytes = statBytes(this.out);
-    return { bytes: this.finalBytes };
+    return { bytes: statBytes(this.out) };
   }
 
   /**
@@ -649,10 +664,17 @@ export class WebRecorder {
       });
   }
 
-  /** 予期しない終了（トラック切断・録音エラー）: finalize してから onTerminated を通知。 */
+  /**
+   * 予期しない終了（トラック切断・録音エラー）。書き切りを待たずに onTerminated を通知し、
+   * すぐ「保存中」にできるようにする。受け手も stop() を呼んで完了を待つ（同じ Promise を共有）。
+   * 起動途中など受け手がこの録音を知らない場合もあるので、ファイルを閉じる処理は自分で始めておく。
+   */
   private handleUnexpectedEnd(): void {
     if (this.stopped) return;
-    void this.stop().finally(() => this.onTerminated?.());
+    this.stop().catch((e) =>
+      console.error("[remote-meeting-recorder] 録音の終了処理に失敗", e)
+    );
+    this.onTerminated?.();
   }
 
   /** システム音声（ループバック）を取得。Electron メイン session に一時ハンドラを張って getDisplayMedia。 */

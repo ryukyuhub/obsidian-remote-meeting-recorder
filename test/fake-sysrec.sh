@@ -7,6 +7,7 @@
 # 環境変数: FAKE_NO_PIDFILE=1（pidfile を書かない=起動失敗）/ FAKE_MIX_FAIL=1（mix を失敗）
 #           FAKE_NORMALIZE_FAIL=1（normalize を失敗）
 #           FAKE_NORMALIZE_UNCHANGED=1（変更不要=exit 3 を再現）
+#           FAKE_STOP_GATE=<path>（停止要求後、このファイルが出来るまで終了処理を終えない）
 #           FAKE_OLD_BINARY=1（--version を知らない旧バイナリを再現）
 
 # ---- 版数申告 ----
@@ -28,11 +29,12 @@ emit() { # $1=status-file $2=json行
 # ---- mix サブコマンド ----
 if [ "$1" = "mix" ]; then
   shift
-  OUT=""
+  OUT=""; MIXED=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --out) OUT="$2"; shift 2 ;;
-      --in|--agc|--normalize|--channels) shift 2 ;;
+      --in) MIXED="$MIXED$(cat "$2") "; shift 2 ;; # 両方の入力が渡ったことを検証できるように残す
+      --agc|--normalize|--channels) shift 2 ;;
       *) shift ;;
     esac
   done
@@ -40,7 +42,7 @@ if [ "$1" = "mix" ]; then
     echo "sysrec: fake mix 失敗" >&2
     exit 1
   fi
-  printf 'fake-mixed-audio\n' >"$OUT"
+  printf 'fake-mixed-audio\n%s\n' "$MIXED" >"$OUT"
   echo '{"bytes":16,"durationSec":3,"event":"mixed","path":"'"$OUT"'"}'
   exit 0
 fi
@@ -87,6 +89,12 @@ done
 BASE="${OUT%.*}" # deletingPathExtension 相当
 
 finalize() {
+  if [ -n "$FAKE_STOP_GATE" ]; then
+    # 終了処理が長引いている状態: 中間ファイルは書きかけで、stopped も記録していない
+    printf 'partial-sys\n' >"${BASE}.sys.m4a"
+    printf 'partial-mic\n' >"${BASE}.mic.m4a"
+    while [ ! -e "$FAKE_STOP_GATE" ]; do sleep 0.1; done
+  fi
   if [ "$SOURCE" = "both" ]; then
     printf 'fake-sys\n' >"${BASE}.sys.m4a"
     printf 'fake-mic\n' >"${BASE}.mic.m4a"
