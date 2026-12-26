@@ -12,7 +12,7 @@
 import type { TerminalEvent, SessionMeta, StartOptions } from "../types";
 import type { RecorderContext } from "../context";
 import { startRecording, type StartResult } from "./start";
-import { stopRecording } from "./stop";
+import { stopErrorEvent, stopRecording } from "./stop";
 import { startWebRecording } from "./startWeb";
 import { stopWebRecording } from "./stopWeb";
 import type { SilentSource, WebRecorder } from "./webCapture";
@@ -36,6 +36,11 @@ export interface BackendDeps {
   getCtx: () => RecorderContext;
   /** ユーザー通知（Notice）。バックエンドを obsidian 非依存に保つため注入する。 */
   notify: (message: string) => void;
+  /**
+   * バックエンド側の都合（Windows のトラック切断など）で保存に入る直前の通知。
+   * main.ts の beginSaving へ届ける。必ず後から onTerminal が続く。
+   */
+  onFinalizing: (sessionId: string) => void;
   /**
    * 予期しない終端の合流点（Windows のトラック切断など）。
    * main.ts の handleTerminal へ届ける。冪等が前提。
@@ -238,7 +243,7 @@ class Win32Backend implements RecorderBackend {
     const r = await startWebRecording(
       this.deps.getCtx(),
       opts,
-      (id) => this.onUnexpectedEnd(id),
+      (id) => void this.onUnexpectedEnd(id),
       (sources, routing) => this.deps.notify(webSilenceMessage(sources, routing))
     );
     this.webRecorders.set(r.sessionId, r.recorder);
@@ -251,10 +256,26 @@ class Win32Backend implements RecorderBackend {
     return stopWebRecording(this.deps.getCtx(), id, rec);
   }
 
-  /** WebRecorder が予期せず終了したときの合流点。明示停止（Map から除去済み）と冪等。 */
-  private onUnexpectedEnd(id: string): void {
+  /**
+   * WebRecorder が予期せず終了したときの合流点。書き切りの完了前に呼ばれ、完了は stop が待つ。
+   * 明示停止（Map から除去済み）と冪等。
+   */
+  private async onUnexpectedEnd(id: string): Promise<void> {
     if (!this.webRecorders.has(id)) return;
-    void this.stop(id).then((ev) => this.deps.onTerminal(ev, id));
+    try {
+      this.deps.onFinalizing(id);
+    } catch (e) {
+      // 表示側の失敗で停止を止めない
+      console.error("[remote-meeting-recorder] 保存開始の通知に失敗", e);
+    }
+    let ev: TerminalEvent;
+    try {
+      ev = await this.stop(id);
+    } catch (e) {
+      console.error("[remote-meeting-recorder] 停止処理に失敗", e);
+      ev = stopErrorEvent(id, e);
+    }
+    this.deps.onTerminal(ev, id);
   }
 
   attachSession(): void {

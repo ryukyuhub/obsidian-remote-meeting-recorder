@@ -1,10 +1,10 @@
 import * as path from "path";
 import type { RecorderContext } from "../context";
 import type { PendingRecovery, SessionMeta } from "../types";
-import { listSessions, finalizeCleanup } from "../state/sessionStore";
+import { listSessions, finalizeCleanup, readSessionMeta } from "../state/sessionStore";
 import { sessionPaths } from "../state/paths";
 import { isAlive } from "./spawn";
-import { parseDurationSec } from "./stop";
+import { parseDurationSec, statusHasStopped } from "./stop";
 import { sweepOrphans, hasSalvageableIntermediate } from "./sweep";
 
 export interface RestoreResult {
@@ -42,6 +42,24 @@ export function restoreInProgressSessions(ctx: RecorderContext): RestoreResult {
     }
   }
   return { active, needsRemix, interruptedWeb };
+}
+
+/** 停止・保存処理が例外で終わった（stop-error）セッションの状態。 */
+export type StopErrorState =
+  | { kind: "recoverable"; meta: SessionMeta } // 中間ファイルが残っていて復旧（remix）できる
+  | { kind: "still-recording" } // sysrec がまだ録音中か終了処理中。中間ファイルに触ってはいけない
+  | { kind: "none" }; // 復旧できる素材が無い
+
+/**
+ * stop-error の後に復旧へ誘導してよいかを判定する。復旧は中間ファイルを mix・削除するので、
+ * watcher と同じ条件（stopped 記録あり or プロセス死亡）で録音の終了を確かめてから許可する。
+ */
+export function inspectStopError(ctx: RecorderContext, id: string): StopErrorState {
+  const sp = sessionPaths(ctx.paths, id);
+  const meta = readSessionMeta(sp.json); // remix が JSON を読むので、無ければ復旧もできない
+  if (!meta || meta.platform === "win32") return { kind: "none" };
+  if (isAlive(meta.pid) && !statusHasStopped(sp.status)) return { kind: "still-recording" };
+  return hasSalvageableIntermediate(meta) ? { kind: "recoverable", meta } : { kind: "none" };
 }
 
 /**

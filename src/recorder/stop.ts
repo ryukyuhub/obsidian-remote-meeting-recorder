@@ -34,11 +34,21 @@ export function parseDurationSec(statusPath: string): number | undefined {
   return undefined;
 }
 
+/** 停止要求後に sysrec の終了を待つ上限（既定 0.1s×200 = 20s）。 */
+export const STOP_WAIT = { tries: 200, everyMs: 100 };
+
 /**
  * 録音停止（設計書 §5.3）。SIGTERM → status の stopped or pid 死亡を
  * 0.1s×200(=20s) ポーリング → finalizeSession。
+ * 待っても終了を確認できなければ finalize へ進まず stop-error を返す。書き込み中の中間ファイルを
+ * mix・削除すると録音を失うため、ファイルにもセッション情報にも触らず、後の復旧に委ねる。
+ * wait はテストで待ち時間を縮めるためのもの（本番は既定値のまま使う）。
  */
-export async function stopRecording(ctx: RecorderContext, id: string): Promise<TerminalEvent> {
+export async function stopRecording(
+  ctx: RecorderContext,
+  id: string,
+  wait: { tries: number; everyMs: number } = STOP_WAIT
+): Promise<TerminalEvent> {
   const sp = sessionPaths(ctx.paths, id);
   const meta = readSessionMeta(sp.json);
   if (!meta) {
@@ -53,10 +63,10 @@ export async function stopRecording(ctx: RecorderContext, id: string): Promise<T
     }
   }
 
-  for (let i = 0; i < 200; i++) {
-    if (statusHasStopped(sp.status)) break;
-    if (!isAlive(meta.pid)) break;
-    await delay(100);
+  const hasEnded = () => statusHasStopped(sp.status) || !isAlive(meta.pid);
+  for (let i = 0; i < wait.tries && !hasEnded(); i++) await delay(wait.everyMs);
+  if (!hasEnded()) {
+    return stopErrorEvent(id, new Error("sysrec の終了を確認できませんでした"));
   }
 
   return finalizeSession(ctx, meta);
@@ -72,6 +82,15 @@ export function finalizeSession(ctx: RecorderContext, meta: SessionMeta): Promis
   const p = doFinalize(ctx, meta).finally(() => inflight.delete(meta.id));
   inflight.set(meta.id, p);
   return p;
+}
+
+/** 保存処理そのものが例外で落ちたときの終端イベント（UI を「録音中」「保存中」のまま固めない）。 */
+export function stopErrorEvent(id: string, e: unknown): TerminalEvent {
+  return {
+    event: "stop-error",
+    sessionId: id,
+    message: e instanceof Error ? e.message : String(e),
+  };
 }
 
 async function doFinalize(ctx: RecorderContext, meta: SessionMeta): Promise<TerminalEvent> {

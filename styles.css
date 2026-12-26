@@ -136,6 +136,23 @@
 .rmr-btn-stop {
   color: var(--text-normal);
 }
+/* 保存中: disabled でも進行中だと読めるよう薄くしすぎない */
+.rmr-btn-saving:disabled {
+  opacity: 0.8;
+}
+.rmr-spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--background-modifier-border);
+  border-top-color: var(--interactive-accent);
+  border-radius: 50%;
+  animation: rmr-spin 0.9s linear infinite;
+}
+@keyframes rmr-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 /* --- 設定セクション（録音設定 / 音量 / 詳細設定） --- */
 .rmr-section {
   display: flex;

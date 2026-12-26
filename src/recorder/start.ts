@@ -7,7 +7,7 @@ import { newSessionId, writeSessionMeta } from "../state/sessionStore";
 import { sweepOrphans } from "./sweep";
 import { isAlive, pollPidFile, spawnCaffeinate, spawnDetached } from "./spawn";
 import { defaultFilename } from "../util/time";
-import { ensureDir, exists, safeUnlink, tailFile } from "../util/fsx";
+import { ensureDir, exists, intermediatePaths, safeUnlink, tailFile } from "../util/fsx";
 import {
   isSysrecCompatible,
   probeSysrecVersion,
@@ -122,6 +122,8 @@ export async function startRecording(
 
 /**
  * 保存先＋ファイル名から最終 out パスを決める（拡張子強制・衝突連番 2 始まり）。
+ * 最終ファイルが無くても中間ファイルが残っていれば衝突とみなす。復旧待ちの録音は中間ファイル
+ * しか無く、同じ名前で録音すると唯一の音声を上書きして失うため。
  * ext 既定は `.m4a`（macOS/sysrec）。Windows Web Audio 経路は mime に応じて `.m4a`/`.webm` を渡す。
  */
 export function resolveOutPath(saveDir: string, filename: string, ext = ".m4a"): string {
@@ -133,11 +135,17 @@ export function resolveOutPath(saveDir: string, filename: string, ext = ".m4a"):
 
   let candidate = path.join(saveDir, `${stem}${ext}`);
   let n = 2;
-  while (exists(candidate)) {
+  while (isOutPathTaken(candidate)) {
     candidate = path.join(saveDir, `${stem}-${n}${ext}`);
     n++;
   }
   return candidate;
+}
+
+/** 最終ファイルか、その中間ファイル（復旧待ちの音声）が既にあるか。 */
+function isOutPathTaken(out: string): boolean {
+  const { sys, mic } = intermediatePaths(out);
+  return exists(out) || exists(sys) || exists(mic);
 }
 
 function buildArgv(

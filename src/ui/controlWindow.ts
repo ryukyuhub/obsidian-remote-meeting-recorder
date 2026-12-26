@@ -19,6 +19,10 @@ export interface ControlWindowConfig {
   micGainDb: number;
 }
 
+// 窓の幅。手動はフェーダーの操作幅が要るぶん広い（Issue #3）
+const WIDTH_MANUAL = 300;
+const WIDTH_COMPACT = 220;
+
 /** ソース別レベル（0..1）。 */
 export interface SourceLevels {
   system: number;
@@ -29,13 +33,15 @@ const CH_STOP = "rmr:stop";
 const CH_LEVEL = "rmr:level";
 const CH_TICK = "rmr:tick";
 const CH_CONFIG = "rmr:config";
+const CH_SAVING = "rmr:saving"; // 親 → 子（保存中の経過秒。初回で保存中表示へ切り替わる）
 const CH_GAIN = "rmr:gain"; // 子 → 親（フェーダー操作）
 
 /**
  * 常時前面ミニ制御ウィンドウ（設計書 §9.4・§14.3）。
  * frameless/transparent/alwaysOnTop の BrowserWindow を remote 経由で生成し、
  * 会議アプリの前面に波形＋停止を浮かべる。レベルは親のマイクタップから forward。
- * unload/停止で確実に破棄（ゾンビ窓防止）。remote 不在環境では open()=false。
+ * 停止後は保存が終わるまで「保存中」を表示し、終端で閉じる（Issue #11）。
+ * unload/終端で確実に破棄（ゾンビ窓防止）。remote 不在環境では open()=false。
  */
 export class ControlWindowManager {
   private win: BrowserWindowLike | null = null;
@@ -43,6 +49,8 @@ export class ControlWindowManager {
   private stopHandler: ((...args: unknown[]) => void) | null = null;
   private gainHandler: ((...args: unknown[]) => void) | null = null;
   private levelTimer: number | null = null;
+  /** 保存中の経過秒（保存中でなければ null）。窓の読み込み完了前に保存へ入った場合の再送用。 */
+  private savingSec: number | null = null;
   /** 親（Obsidian 本体）の背景抑制を解除したか。cleanup で必ず戻すために持つ。 */
   private parentThrottlingDisabled = false;
 
@@ -61,7 +69,7 @@ export class ControlWindowManager {
     const htmlPath = writeControlWindowHtml();
     if (!htmlPath) return false;
 
-    const W = 420;
+    const W = config.manual ? WIDTH_MANUAL : WIDTH_COMPACT;
     // 縦型ピル: 上段(録音ドット+時間+停止)=40 + ソース行(ラベル+フェーダー+メーター)=34×行数
     // + 上下マージン16。both は 2 行、単体は 1 行。
     const rows = config.source === "both" ? 2 : 1;
@@ -115,7 +123,10 @@ export class ControlWindowManager {
     }
 
     win.loadFile(htmlPath);
-    win.webContents.on("did-finish-load", () => this.safeSend(CH_CONFIG, config));
+    win.webContents.on("did-finish-load", () => {
+      this.safeSend(CH_CONFIG, config);
+      if (this.savingSec != null) this.safeSend(CH_SAVING, this.savingSec);
+    });
 
     // 停止・ゲイン操作（子 → 親）: ipcMain 経由で親レンダラのハンドラを呼ぶ
     this.ipcMain = remote.ipcMain ?? null;
@@ -179,6 +190,20 @@ export class ControlWindowManager {
     this.safeSend(CH_TICK, Math.floor(elapsedSec));
   }
 
+  /** 保存中表示にして経過秒を更新する（保存中は毎秒呼ぶ）。窓は終端時の close() で閉じる。 */
+  setSaving(elapsedSec: number): void {
+    if (!this.win) return;
+    this.savingSec = elapsedSec;
+    this.stopLevelTimer(); // メーターは隠れるので送らない
+    this.safeSend(CH_SAVING, elapsedSec);
+  }
+
+  private stopLevelTimer(): void {
+    if (this.levelTimer == null) return;
+    window.clearInterval(this.levelTimer);
+    this.levelTimer = null;
+  }
+
   private safeSend(channel: string, data: unknown): void {
     try {
       if (this.win && !this.win.isDestroyed?.()) this.win.webContents.send(channel, data);
@@ -207,10 +232,8 @@ export class ControlWindowManager {
   }
 
   private cleanup(): void {
-    if (this.levelTimer) {
-      window.clearInterval(this.levelTimer);
-      this.levelTimer = null;
-    }
+    this.stopLevelTimer();
+    this.savingSec = null;
     this.restoreParentThrottling();
     if (this.ipcMain) {
       try {
