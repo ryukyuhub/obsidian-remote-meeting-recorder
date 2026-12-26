@@ -116,6 +116,8 @@ export interface WebRecorderOptions {
    */
   micGate?: string;
   sysGate?: string;
+  /** マイクに Chromium のノイズ抑制を掛けるか（省略時は掛ける）。 */
+  noiseSuppression?: boolean;
   /** 予期しない終了（トラック切断・録音エラー・onunload 以外の停止）で呼ばれる。 */
   onTerminated?: () => void;
   /**
@@ -192,6 +194,7 @@ export class WebRecorder {
   private readonly channels?: number;
   private readonly manualMix: boolean;
   private readonly agc: boolean;
+  private readonly noiseSuppression: boolean;
   private readonly onTerminated?: () => void;
   private readonly onSilence?: WebRecorderOptions["onSilence"];
   private silenceTimer: number | null = null;
@@ -232,6 +235,7 @@ export class WebRecorder {
     this.manualMix = !!o.manualMix;
     // 手動ミキサーは AGC と排他（macOS の argv 組み立てと同じ規則）。
     this.agc = !!o.agc && !o.manualMix;
+    this.noiseSuppression = o.noiseSuppression ?? true;
     // ノイズゲートは AGC・手動ミキサーのどちらとも独立（切るのはゲート設定 "off" のみ）。
     this.micGateOpenRms = gateOpenRmsOf(o.micGate ?? "off");
     this.sysGateOpenRms = gateOpenRmsOf(o.sysGate ?? "off");
@@ -720,11 +724,21 @@ export class WebRecorder {
 
   /** マイクを取得。指定デバイスが無ければ既定にフォールバック。 */
   private async acquireMicStream(deviceId?: string): Promise<MediaStream> {
+    // noiseSuppression は省略するとブラウザ既定（有効）になるため、オフのときも false を明示する。
     const base: MediaTrackConstraints = {
       echoCancellation: true,
-      noiseSuppression: true,
+      noiseSuppression: this.noiseSuppression,
       autoGainControl: true,
     };
+    const stream = await this.requestMicStream(base, deviceId);
+    this.logMicProcessing(stream);
+    return stream;
+  }
+
+  private async requestMicStream(
+    base: MediaTrackConstraints,
+    deviceId?: string
+  ): Promise<MediaStream> {
     try {
       return await navigator.mediaDevices.getUserMedia({
         audio: deviceId ? { ...base, deviceId: { exact: deviceId } } : base,
@@ -737,5 +751,18 @@ export class WebRecorder {
       }
       throw e;
     }
+  }
+
+  /** 制約は希望値にすぎず無視されることがあるため、マイクに実際に掛かっている処理を残す。 */
+  private logMicProcessing(stream: MediaStream): void {
+    const track = stream.getAudioTracks()[0];
+    if (!track) return;
+    const applied = track.getSettings();
+    console.debug("[remote-meeting-recorder] マイクの音声処理", {
+      requestedNoiseSuppression: this.noiseSuppression,
+      noiseSuppression: applied.noiseSuppression,
+      echoCancellation: applied.echoCancellation,
+      autoGainControl: applied.autoGainControl,
+    });
   }
 }

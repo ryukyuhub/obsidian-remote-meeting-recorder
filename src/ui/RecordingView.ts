@@ -11,6 +11,12 @@ import {
   levelModeOf,
   type LevelMode,
 } from "../levelMode";
+import {
+  MIC_NOISE_REDUCTION_HINT,
+  MIC_NOISE_REDUCTION_SHORT_LABEL,
+  getMicNoiseReduction,
+  setMicNoiseReduction,
+} from "../noiseReduction";
 import { WaveformRenderer } from "../audio/waveform";
 import { defaultFilename, formatElapsed } from "../util/time";
 import { pickMarkdownNote } from "./NotePicker";
@@ -262,7 +268,7 @@ export class RecordingView extends ItemView {
 
     // --- 設定: めったに変えないもの（既定は折りたたみ） ---
     const advanced = this.addSection(shell, "詳細設定", true);
-    this.buildGateRows(advanced, active != null);
+    this.buildNoiseRows(advanced, active != null);
     this.buildStaticRow(advanced, "形式", "M4A（固定）");
     this.buildControlWindowRow(advanced);
     this.buildWhisperModelRow(advanced);
@@ -465,7 +471,7 @@ export class RecordingView extends ItemView {
   }
 
   /**
-   * ラベル付きチェックボックス行の共通生成（試聴 / ミニ制御窓）。
+   * ラベル付きチェックボックス行の共通生成（試聴 / ノイズ低減 / ミニ制御窓）。
    * 説明文まで含めて label にするので、文字のどこを押しても切り替わる（Issue #7）。
    */
   private buildCheckboxRow(
@@ -552,15 +558,16 @@ export class RecordingView extends ItemView {
   }
 
   /**
-   * ノイズゲート（無音カット）の行群。録音レベルのどのモードでも効く（切るのはゲート
-   * 設定の「オフ」のみ・設定画面と双方向同期）。録音開始時に固定される値
+   * マイクのノイズリダクションとノイズゲート（無音カット）の行群。録音レベルのどのモードでも
+   * 効く（切るのは各設定の「オフ」のみ・設定画面と双方向同期）。録音開始時に固定される値
    * （macOS: sysrec 引数 / Windows: Web 録音の初期化）なので、録音中はロック（次の録音から反映）。
    */
-  private buildGateRows(panel: HTMLElement, locked: boolean): void {
+  private buildNoiseRows(panel: HTMLElement, locked: boolean): void {
     const active = this.plugin.activeRecording;
     const s = this.plugin.settings;
     const gateSrc = active ? active.source : this.vSource;
     if (gateSrc !== "system") {
+      this.buildMicNoiseReductionRow(panel, locked);
       this.buildGateRow(panel, "マイクゲート", locked, () => s.micNoiseGate, (v) => {
         s.micNoiseGate = v;
       });
@@ -570,6 +577,21 @@ export class RecordingView extends ItemView {
         s.sysNoiseGate = v;
       });
     }
+  }
+
+  /** マイクのノイズリダクション行（設定値と直結・変更は即保存）。 */
+  private buildMicNoiseReductionRow(panel: HTMLElement, locked: boolean): void {
+    const s = this.plugin.settings;
+    const isWindows = process.platform === "win32";
+    this.buildCheckboxRow(panel, MIC_NOISE_REDUCTION_SHORT_LABEL, {
+      checked: getMicNoiseReduction(s, isWindows),
+      disabled: locked,
+      hint: MIC_NOISE_REDUCTION_HINT,
+      onChange: (checked) => {
+        setMicNoiseReduction(s, isWindows, checked);
+        void this.plugin.saveSettings();
+      },
+    });
   }
 
   /** ノイズゲート行（設定値と直結・変更は即保存）。 */

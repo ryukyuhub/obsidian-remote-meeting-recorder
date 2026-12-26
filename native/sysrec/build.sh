@@ -22,11 +22,35 @@ cat > Version.generated.swift <<EOF
 let sysrecVersion = "$VERSION"
 EOF
 
+# マイクのノイズ除去（C）。RNNoise は重みの表が約 5MB あるため並列にコンパイルする。
+# 前回の残りをリンクしないよう作り直し、1 つでも失敗したら全体を失敗させる
+# （まとめて wait すると個々の終了コードが捨てられるので、1 つずつ待つ）。
+echo "[sysrec] compiling C (RNNoise)"
+RNN=vendor/rnnoise
+rm -rf build
+mkdir -p build
+OBJS=""
+PIDS=""
+for c in mic_denoise.c "$RNN"/src/*.c; do
+  o="build/$(basename "$c" .c).o"
+  clang -O3 -DDISABLE_DEBUG_FLOAT -I"$RNN/include" -I"$RNN/src" -c "$c" -o "$o" &
+  PIDS="$PIDS $!"
+  OBJS="$OBJS $o"
+done
+FAILED=0
+for p in $PIDS; do wait "$p" || FAILED=1; done
+if [ "$FAILED" -ne 0 ]; then
+  echo "[sysrec] C のコンパイルに失敗しました" >&2
+  exit 1
+fi
+
 echo "[sysrec] compiling -> $OUT"
 # -swift-version 5: CLI 用途のため厳格な並行性チェックを緩める
 # ソースは分割済み（sysrec.swift = 契約/キャプチャ/統括、DspKit = レベル処理、DeviceKit = デバイス）
+# $OBJS は空白区切りの一覧なので引用符を付けない。
 swiftc -O -swift-version 5 -parse-as-library \
-  sysrec.swift DspKit.swift DeviceKit.swift Version.generated.swift -o "$OUT" \
+  -import-objc-header mic_denoise.h \
+  sysrec.swift DspKit.swift DeviceKit.swift Version.generated.swift $OBJS -o "$OUT" \
   -framework AVFoundation \
   -framework CoreMedia \
   -framework CoreAudio \

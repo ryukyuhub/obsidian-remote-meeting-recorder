@@ -10,9 +10,12 @@ import { defaultFilename } from "../util/time";
 import { ensureDir, exists, intermediatePaths, safeUnlink, tailFile } from "../util/fsx";
 import {
   isSysrecCompatible,
+  micDenoiseUnsupportedMessage,
   probeSysrecVersion,
+  supportsMicDenoise,
   sysrecIncompatibleMessage,
 } from "../util/sysrecVersion";
+import { getMicNoiseReduction } from "../noiseReduction";
 
 export interface StartResult {
   sessionId: string;
@@ -20,6 +23,8 @@ export interface StartResult {
   pid: number;
   /** 永続化されたセッションメタ（startedAt を含む・watcher/UI はこれを正とする） */
   meta: SessionMeta;
+  /** 録音は始まったが、利用者に知らせることがあるときの文言 */
+  notice?: string;
 }
 
 /** 起動失敗（ログ tail 付き）。UI は start-error として扱う。 */
@@ -57,6 +62,11 @@ export async function startRecording(
     throw new StartError(sysrecIncompatibleMessage(ver, bin));
   }
 
+  // マイクのノイズリダクション。非対応の sysrec は引数を黙って無視するので、渡さずに知らせる。
+  const wantsMicDenoise = o.source !== "system" && getMicNoiseReduction(ctx.settings, false);
+  const micDenoise = wantsMicDenoise && supportsMicDenoise(ver);
+  const notice = wantsMicDenoise && !micDenoise ? micDenoiseUnsupportedMessage(ver) : undefined;
+
   // 1. 孤児掃除（開始前に状態をきれいにする）
   sweepOrphans(ctx);
 
@@ -78,7 +88,7 @@ export async function startRecording(
   fs.writeFileSync(sp.level, JSON.stringify({ system: 0, mic: 0 }));
 
   // 4. argv
-  const argv = buildArgv(ctx, o, out, sp);
+  const argv = buildArgv(ctx, o, out, sp, micDenoise);
 
   // 5. 起動 → pidfile 待ち → 生存確認
   let spawnedPid: number;
@@ -117,7 +127,7 @@ export async function startRecording(
   // 7. スリープ抑止の保険（pid 終了で自動終了）
   spawnCaffeinate(polled);
 
-  return { sessionId: id, out, pid: polled, meta };
+  return { sessionId: id, out, pid: polled, meta, notice };
 }
 
 /**
@@ -152,7 +162,8 @@ function buildArgv(
   ctx: RecorderContext,
   o: StartOptions,
   out: string,
-  sp: SessionFilePaths
+  sp: SessionFilePaths,
+  micDenoise: boolean
 ): string[] {
   // Manual モードは AGC を使わない（手動ゲインで置き換え）。
   const agc = o.manualMix ? "off" : o.agc ? "on" : "off";
@@ -180,6 +191,7 @@ function buildArgv(
     );
   }
   if (o.micDevice) argv.push("--mic-device", o.micDevice);
+  if (micDenoise) argv.push("--mic-denoise", "on");
   return argv;
 }
 

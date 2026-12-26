@@ -9,6 +9,14 @@ import {
   levelModeOf,
   type LevelMode,
 } from "./levelMode";
+import {
+  DEFAULT_MIC_NOISE_REDUCTION,
+  MIC_NOISE_REDUCTION_LABEL,
+  getMicNoiseReduction,
+  micNoiseReductionDescription,
+  setMicNoiseReduction,
+  type MicNoiseReductionSettings,
+} from "./noiseReduction";
 import { binCandidates } from "./util/resolveBin";
 import { DoctorModal } from "./ui/DoctorModal";
 import {
@@ -19,7 +27,7 @@ import {
 } from "./transcribe/resolveWhisper";
 
 /** プラグイン設定（設計書 §9.3）。録音ごとの値はビューが持ち、ここは初期プリセット。 */
-export interface RMRSettings {
+export interface RMRSettings extends MicNoiseReductionSettings {
   /** sysrec バイナリの絶対パス（空なら自動検出） */
   binPath: string;
   /** 既定保存先（Vault 内なら Vault 相対、外なら絶対） */
@@ -63,6 +71,7 @@ export const DEFAULT_SETTINGS: RMRSettings = {
   sampleRate: 48000,
   channels: 1,
   defaultAgc: true,
+  ...DEFAULT_MIC_NOISE_REDUCTION,
   micNoiseGate: "-40",
   sysNoiseGate: "off",
   enableManualMixer: false,
@@ -208,6 +217,14 @@ export class RMRSettingTab extends PluginSettingTab {
         s.enableManualMixer = flags.manualMix;
         this.plugin.applyDefaultLevelMode(mode);
       }
+    );
+
+    const isWindows = process.platform === "win32";
+    this.bindToggle(
+      MIC_NOISE_REDUCTION_LABEL,
+      micNoiseReductionDescription(isWindows),
+      () => getMicNoiseReduction(s, isWindows),
+      (v) => setMicNoiseReduction(s, isWindows, v)
     );
 
     this.bindDropdown(

@@ -1,0 +1,2 @@
+# RNNoise の重み（約 4.9MB の数値列）。差分を表示しても読めないため抑止する。
+native/sysrec/vendor/rnnoise/src/rnnoise_data.c -diff

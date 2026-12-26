@@ -11,7 +11,12 @@ export const REQUIRED_SYSREC_ABI = 2;
 export interface SysrecVersion {
   version: string;
   abi: number;
+  /** 申告された追加機能（申告しない版では空）。ABI を上げずに足した引数の対応可否を見る。 */
+  features: string[];
 }
+
+/** マイクのノイズリダクション（`--mic-denoise`）に対応していることを示す機能名。 */
+const FEATURE_MIC_DENOISE = "mic-denoise";
 
 /**
  * `sysrec --version` を叩いて版数を得る。古いバイナリは `--version` を知らず
@@ -25,9 +30,19 @@ export function probeSysrecVersion(bin: string): SysrecVersion | null {
       timeout: 5000,
       stdio: ["ignore", "pipe", "ignore"],
     });
-    const obj = JSON.parse(out.trim()) as { version?: unknown; abi?: unknown };
+    const obj = JSON.parse(out.trim()) as {
+      version?: unknown;
+      abi?: unknown;
+      features?: unknown;
+    };
     if (typeof obj.abi !== "number") return null;
-    return { abi: obj.abi, version: typeof obj.version === "string" ? obj.version : "?" };
+    return {
+      abi: obj.abi,
+      version: typeof obj.version === "string" ? obj.version : "?",
+      features: Array.isArray(obj.features)
+        ? obj.features.filter((f): f is string => typeof f === "string")
+        : [],
+    };
   } catch {
     // --version 非対応（古い）／実行不可／タイムアウト
     return null;
@@ -37,6 +52,20 @@ export function probeSysrecVersion(bin: string): SysrecVersion | null {
 /** 現在のプラグインで使える版か。 */
 export function isSysrecCompatible(v: SysrecVersion | null): v is SysrecVersion {
   return !!v && v.abi >= REQUIRED_SYSREC_ABI;
+}
+
+/** マイクのノイズリダクション（`--mic-denoise`）に対応した版か。 */
+export function supportsMicDenoise(v: SysrecVersion): boolean {
+  return v.features.includes(FEATURE_MIC_DENOISE);
+}
+
+/** ノイズリダクションがオンなのに非対応のときの文言（doctor / 録音開始で共通・録音はできる）。 */
+export function micDenoiseUnsupportedMessage(v: SysrecVersion): string {
+  return (
+    `マイクのノイズリダクションがオンですが、今の sysrec（v${v.version}）は対応していないため掛かりません。` +
+    `録音自体はできます。\n` +
+    `診断（doctor）の「sysrec を取得」で最新版に入れ替えてください。`
+  );
 }
 
 /** `0.11.6` のような版数を [major, minor, patch] にする（読めなければ null）。 */
