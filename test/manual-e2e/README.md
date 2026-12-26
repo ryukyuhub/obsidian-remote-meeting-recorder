@@ -1,13 +1,13 @@
 # 手動 E2E テスト（実機チェックリスト）
 
-自動テスト（`npm run test:e2e` / `npm run test:audio`）ではカバーできない**実機依存の挙動**を確認するためのチェックリスト集。バグの再発防止のため、下記のタイミングで定期的に実施する。
+自動テスト（`npm run test:e2e` / `npm run test:audio` / `npm run test:dsp`）ではカバーできない**実機依存の挙動**を確認するためのチェックリスト集。バグの再発防止のため、下記のタイミングで定期的に実施する。
 
 ## ファイル構成
 
 | ファイル | 内容 | 所要時間 | 対象機 |
 |---|---|---|---|
 | [01-smoke.md](01-smoke.md) | 最小限のスモークテスト | 約5分 | macOS / Windows |
-| [02-recording-macos.md](02-recording-macos.md) | macOS 録音（sysrec / Core Audio タップ） | 約20分 | macOS |
+| [02-recording-macos.md](02-recording-macos.md) | macOS 録音（sysrec / Core Audio タップ） | 約20分（ノイズリダクションの MAC-15〜21 は別） | macOS |
 | [03-recording-windows.md](03-recording-windows.md) | Windows 録音（Web Audio 経路） | 約15分 | Windows |
 | [04-robustness.md](04-robustness.md) | 堅牢性（クラッシュ復旧・remix・sweep） | 約15分 | macOS 中心 |
 | [05-transcription.md](05-transcription.md) | 文字起こし（whisper.cpp） | 約15分 | macOS / Windows |
@@ -25,7 +25,11 @@
 | **月次（大きな変更がなくても）** | 01-smoke を両OSで |
 | **四半期に1回** | 07-combinations の全項目 |
 
-先に自動テスト `npm run test:e2e` が全パスしていることを前提とする（状態機械の回帰は自動側で検出する）。
+先に自動テスト `npm run test:e2e` が全パスしていることを前提とする（状態機械の回帰は自動側で検出する）。ノイズ除去（`native/sysrec/mic_denoise.*`・`vendor/rnnoise/`）を変えたときは `npm run test:dsp` も実行する。C コンパイラが無い環境ではスキップされるので、docker を使う:
+
+```sh
+docker run --rm --network none -v "$PWD":/w -w /w node:20 sh test/mic-denoise.sh
+```
 
 ## 実施方法
 

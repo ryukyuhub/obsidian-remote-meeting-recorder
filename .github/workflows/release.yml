@@ -38,6 +38,10 @@ jobs:
           OUT_DIR: ./build
         run: npm run build
 
+      # マイクのノイズ除去（RNNoise）。arm64 用の計算経路はこのランナーで実行して確かめる。
+      - name: Test mic denoise (C)
+        run: npm run test:dsp
+
       - name: Build sysrec helper (Swift / ScreenCaptureKit)
         run: npm run build-sysrec
 
@@ -47,6 +51,9 @@ jobs:
           test -f ./build/manifest.json
           test -f ./build/styles.css
           test -f ./native/sysrec/sysrec
+          test -f ./THIRD_PARTY_NOTICES.md
+          # プラグインはこの申告を見て --mic-denoise を渡す。欠けると黙って無効になる。
+          ./native/sysrec/sysrec --version | grep -q '"mic-denoise"'
 
       # Attestation はリリース成功の必須条件ではない（codeload の一時障害で
       # 失敗し得るため）。健康なら付く「ベストエフォート」運用にする。
@@ -71,4 +78,5 @@ jobs:
             ./build/main.js \
             ./build/manifest.json \
             ./build/styles.css \
-            ./native/sysrec/sysrec
+            ./native/sysrec/sysrec \
+            ./THIRD_PARTY_NOTICES.md
