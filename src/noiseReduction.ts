@@ -48,5 +48,10 @@ export function micNoiseReductionDescription(isWindows: boolean): string {
   const desc =
     "空調などの環境ノイズを録音中に減らします。マイクのみに掛かり、相手の声には掛かりません。" +
     "変更は次の録音から反映されます。";
-  return isWindows ? desc : `${desc}対応した版の sysrec が必要です（診断で確認できます）。`;
+  if (isWindows) return desc;
+  // 雑音より小さい声は、除去そのもので弱くなる（実測で雑音より 7dB 小さい声が約 32dB 低下）。
+  return (
+    `${desc}雑音より小さい声は、一緒に弱くなることがあります。` +
+    "対応した版の sysrec が必要です（診断で確認できます）。"
+  );
 }

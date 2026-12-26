@@ -54,8 +54,35 @@ const api = await import(pathToFileURL(bundlePath).href);
 // --- 設定の読み書きと録音ビューを本物のまま動かすためのバンドル（obsidian は空のクラスで代用） ---
 const OBSIDIAN_CLASSES = [
   "FileSystemAdapter", "FuzzySuggestModal", "ItemView", "MarkdownView", "Menu", "Modal",
-  "Notice", "Plugin", "PluginSettingTab", "Setting", "TFile",
+  "Notice", "Plugin", "PluginSettingTab", "TFile",
 ];
+// 設定行のスタブ。作られた行を Setting.created に残し、テストから部品の onChange を呼べるようにする。
+const SETTING_STUB = `
+class Component {
+  setValue(v) { this.value = v; return this; }
+  onChange(cb) { this.change = cb; return this; }
+}
+for (const m of [
+  "addOption", "onClick", "removeCta", "setButtonText", "setCta", "setDisabled",
+  "setPlaceholder", "setTooltip",
+]) Component.prototype[m] = function () { return this; };
+export class Setting {
+  static created = [];
+  components = [];
+  constructor() { Setting.created.push(this); }
+  setName(name) { this.name = name; return this; }
+  setDesc() { return this; }
+  setHeading() { return this; }
+}
+for (const m of ["addButton", "addDropdown", "addText", "addToggle"]) {
+  Setting.prototype[m] = function (build) {
+    const c = new Component();
+    this.components.push(c);
+    build(c);
+    return this;
+  };
+}
+`;
 const obsidianStub = {
   name: "obsidian-stub",
   setup(b) {
@@ -63,7 +90,8 @@ const obsidianStub = {
     b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
       contents:
         OBSIDIAN_CLASSES.map((c) => `export class ${c} {}`).join("\n") +
-        "\nexport const setIcon = () => {};\nexport const normalizePath = (p) => p;",
+        SETTING_STUB +
+        "export const setIcon = () => {};\nexport const normalizePath = (p) => p;",
     }));
   },
 };
@@ -72,6 +100,8 @@ const uiResult = await build({
     contents: `
 export { default as RemoteMeetingRecorderPlugin } from "./src/main";
 export { RecordingView } from "./src/ui/RecordingView";
+export { RMRSettingTab } from "./src/settings";
+export { Setting } from "obsidian";
 `,
     resolveDir: repoRoot,
     sourcefile: "e2e-ui-entry.ts",
@@ -1048,7 +1078,8 @@ function fakeElement(options = {}) {
   return {
     text: options.text ?? "", type: options.attr?.type, children, listeners,
     createDiv: create, createSpan: create, createEl: (_tag, o) => create(o),
-    addClass() {}, addEventListener: (type, cb) => (listeners[type] = cb),
+    empty() {}, setText() {}, addClass() {}, removeClass() {},
+    addEventListener: (type, cb) => (listeners[type] = cb),
   };
 }
 
@@ -1083,6 +1114,51 @@ function testMicNoiseReductionRow() {
   );
   ok(build("mic").checkbox && !build("system").checkbox, "音源がシステム音声だけのときは出さない");
   ok(build("system", { source: "both" }).checkbox?.disabled === true, "録音中・保存中はロックする");
+}
+
+async function testMicNoiseReductionSettingTab() {
+  console.log("\n[21c] 設定画面: トグルは実行中の OS のキーだけを変えて保存する");
+  const original = Object.getOwnPropertyDescriptor(process, "platform");
+  // もう片方の OS の値が違う場合（表示の取り違えが分かる）と同じ場合（両方への書き込みが分かる）を試す
+  for (const [platform, key, otherKey, other] of [
+    ["win32", "micNoiseReductionWin", "micNoiseReductionMac", false],
+    ["win32", "micNoiseReductionWin", "micNoiseReductionMac", true],
+    ["darwin", "micNoiseReductionMac", "micNoiseReductionWin", false],
+    ["darwin", "micNoiseReductionMac", "micNoiseReductionWin", true],
+  ]) {
+    const plugin = new ui.RemoteMeetingRecorderPlugin();
+    plugin.loadData = async () => ({ [key]: true, [otherKey]: other });
+    await plugin.loadSettings();
+    const saved = [];
+    Object.assign(plugin, {
+      manifest: { name: "test", version: "0.0.0" },
+      getPluginDir: () => repoRoot,
+      listMicDevices: async () => [],
+      saveSettings: async () => void saved.push({ ...plugin.settings }),
+    });
+    const before = { ...plugin.settings };
+    const tab = new ui.RMRSettingTab(null, plugin);
+    tab.containerEl = fakeElement();
+
+    Object.defineProperty(process, "platform", { ...original, value: platform });
+    try {
+      ui.Setting.created.length = 0;
+      tab.display();
+      const toggle = ui.Setting.created.find((s) => s.name === "マイクのノイズリダクション")?.components[0];
+      ok(
+        toggle?.value === before[key],
+        `${platform}（${otherKey}=${other}）: ${key} の値を表示する（実際: ${toggle?.value}）`
+      );
+      await toggle?.change(!before[key]);
+    } finally {
+      Object.defineProperty(process, "platform", original);
+    }
+    const changed = Object.keys(before).filter((k) => saved[0]?.[k] !== before[k]);
+    ok(
+      saved.length === 1 && changed.join() === key && saved[0][key] === !before[key],
+      `${platform}（${otherKey}=${other}）: ${key} だけを変えて保存する（実際に変わったキー: ${changed.join() || "なし"}）`
+    );
+  }
 }
 
 async function testMicDenoiseArgv() {
@@ -1382,6 +1458,7 @@ try {
   testSavingSessions();
   await testMicNoiseReductionSettings();
   testMicNoiseReductionRow();
+  await testMicNoiseReductionSettingTab();
   testWebAgcCore();
   testWebNormalizerCore();
   testWebGateCore();
