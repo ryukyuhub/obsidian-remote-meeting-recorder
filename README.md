@@ -130,9 +130,8 @@ recording.
 - Only the microphone is processed. Other participants' voices that leak from your
   speakers into the microphone are not removed.
 - On macOS, the live monitor (試聴) does not reflect this setting.
-- If you speak quietly in loud noise, parts of your voice may be lost and the
-  transcript may get worse. If quiet speech is cut off, lower the microphone noise
-  gate ("マイクゲート").
+- If you speak quietly in loud noise, noise reduction itself may remove parts of
+  your voice, and the transcript may get worse.
 
 ## Troubleshooting
 

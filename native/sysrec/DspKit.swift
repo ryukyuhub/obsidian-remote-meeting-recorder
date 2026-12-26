@@ -134,7 +134,8 @@ final class AGCProcessor {
 final class ManualGain {
     private let lock = NSLock()
     private var target: Float
-    private var current: Float
+    /// 直前のチャンクの終わりに掛けていたゲイン（process を呼ぶスレッドからだけ読むこと）。
+    private(set) var current: Float
 
     init(db: Double) { let g = ManualGain.linear(db); target = g; current = g }
 
@@ -342,6 +343,7 @@ func scaledBitrate(_ base: Int, sampleRate: Int) -> Int {
 /// 有音が hold を超えて途切れたら緩やかに閉じる（語尾切れ・チャタリングを避ける）。
 /// AGC のオン/オフとは独立に効く。判定は AGC で持ち上げる前の生入力 RMS で行う
 /// （AGC 有効時にノイズ床が増幅されても判定がぶれない＝綱引きしないため）。
+/// マイクのノイズ除去が有効なときも、除去する前の音の RMS で判定する（CaptureLane が渡す）。
 final class NoiseGate {
     static let floor: Float = 0.0        // 閉時ゲイン（0＝ほぼ無音）
     static let holdSec: Double = 0.2     // 有音が途切れても開けておく保持時間

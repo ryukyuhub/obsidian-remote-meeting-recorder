@@ -178,16 +178,18 @@ final class WriterBox {
         self.noiseGate = gate ? NoiseGate(thresholdDb: gateDb) : nil
     }
 
-    /// サンプルバッファを追記する（必要なら初回にライタ生成）。
-    func append(_ sb: CMSampleBuffer) {
-        guard CMSampleBufferGetNumSamples(sb) > 0 else { return }
+    /// サンプルバッファを追記する（必要なら初回にライタ生成）。書けたら true。
+    /// gateRMS はノイズゲートの判定に使う RMS。nil なら渡された音そのものから測る。
+    @discardableResult
+    func append(_ sb: CMSampleBuffer, gateRMS: Float? = nil) -> Bool {
+        guard CMSampleBufferGetNumSamples(sb) > 0 else { return true }
         if writer == nil { setup(with: sb) }
-        guard let input, !failed else { return }
-        let toWrite = processed(sb) ?? sb
+        guard let input, !failed else { return false }
+        let toWrite = processed(sb, gateRMS: gateRMS) ?? sb
         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
-        if input.isReadyForMoreMediaData {
-            if input.append(toWrite) { lastPTS = pts }
-        }
+        guard input.isReadyForMoreMediaData, input.append(toWrite) else { return false }
+        lastPTS = pts
+        return true
     }
 
     /// AGC+リミッターを適用した新しい CMSampleBuffer を返す。
@@ -196,7 +198,7 @@ final class WriterBox {
     /// CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer 直呼びはサイズ厳格化で
     /// -12737 を返すことがある）。取り出した blockBuffer は元バッファと同一メモリとは
     /// 限らないため、加工後は必ず新しい CMSampleBuffer に包み直して返す。
-    private func processed(_ sb: CMSampleBuffer) -> CMSampleBuffer? {
+    private func processed(_ sb: CMSampleBuffer, gateRMS: Float?) -> CMSampleBuffer? {
         guard let fmt = CMSampleBufferGetFormatDescription(sb),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)?.pointee,
               asbd.mFormatID == kAudioFormatLinearPCM,
@@ -221,8 +223,9 @@ final class WriterBox {
                         chans.append(p)
                     }
                 }
-                // ノイズゲート判定用に AGC 前の生 RMS を測る（マイクのみ）。
-                let rawRMS = self.noiseGate != nil ? NoiseGate.rms(chans, frames: frames, stride: stride) : 0
+                // ノイズゲート判定用に AGC 前の生 RMS を測る（ゲートを使うときのみ）。
+                let rawRMS = self.noiseGate != nil
+                    ? (gateRMS ?? NoiseGate.rms(chans, frames: frames, stride: stride)) : 0
                 self.agc?.process(chans, frames: frames, stride: stride, sampleRate: sr)
                 self.limiter.process(chans, frames: frames, stride: stride, sampleRate: sr)
                 // 無音（生入力が閾値未満）ならゲートで出力をほぼ 0 まで落とす。
@@ -361,6 +364,11 @@ final class FormatNormalizer {
         }
     }
     func convert(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let out = convertOrFail(input), out.frameLength > 0 else { return nil }
+        return out
+    }
+    /// convert と同じ変換。失敗（nil）と、変換器が抱えてまだ何も出ない状態（frameLength 0）を区別する。
+    func convertOrFail(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         guard let converter else { return input } // 同一フォーマット＝素通し
         let ratio = targetFormat.sampleRate / input.format.sampleRate
         let cap = AVAudioFrameCount(Double(input.frameLength) * ratio) + 32
@@ -371,8 +379,7 @@ final class FormatNormalizer {
             if supplied { outStatus.pointee = .noDataNow; return nil }
             supplied = true; outStatus.pointee = .haveData; return input
         }
-        if status == .error || out.frameLength == 0 { return nil }
-        return out
+        return status == .error ? nil : out
     }
 }
 
@@ -917,6 +924,11 @@ struct LaneStats {
 /// 順に通す。ノイズ除去は数十 ms ぶんの音を抱えるので、書き込み数は常に実時刻より遅れる。
 /// 遅れの判定を書き込み数で行うと、抱えているだけの音を取りこぼしと誤認して無音を挟み、
 /// 以降がずれる。そのため判定は「受け入れた数」（accepted）で行い、補う無音も同じ経路へ通す。
+/// 裏返すと、ノイズ除去より後で失敗したぶんはこの判定では補われないので、別に数えて（unwritten）
+/// 同じ長さの無音で補う。
+///
+/// マイクのノイズゲートは、ノイズ除去が有効でも**除去する前の音量**で開閉する。除去後の音量で
+/// 判定すると、騒がしい場所の小声（雑音ごとなら閾値を超える）が閾値を割り、丸ごと無音になる。
 final class CaptureLane {
     private let box: WriterBox?
     private let gain: ManualGain
@@ -935,6 +947,15 @@ final class CaptureLane {
     // 以下はすべて queue 上でのみ触る
     /// ノイズ除去へ渡した総フレーム数（laneRate 単位・補った無音を含む）。
     private var accepted: Int64 = 0
+    /// ノイズ除去から出てきた総フレーム数（laneRate 単位）。
+    private var emitted: Int64 = 0
+    /// ノイズ除去へ渡した音の、除去前の RMS と終端位置（accepted と同じ数え方）。
+    /// まだ全部は出てきていないものだけを残す。ゲートの判定に使う（appendDenoised）。
+    private var inputLevels: [(end: Int64, rms: Float)] = []
+    /// ノイズ除去より後で失敗して書けていないフレーム数と、それを無音で補ったフレーム数
+    /// （どちらも設定レート単位）。
+    private var unwritten: Int64 = 0
+    private var refilled: Int64 = 0
     /// ノイズ除去の残りを吐き出し終えたか。以降に届いたバッファは書かない。
     private var flushed = false
     private var norm: FormatNormalizer?
@@ -1056,16 +1077,65 @@ final class CaptureLane {
     private func denoiseAndAppend(_ pcm: AVAudioPCMBuffer, _ denoiser: MicDenoiser) -> Float? {
         guard let clean = denoiser.process(pcm) else { return nil }
         accepted += Int64(pcm.frameLength)
+        inputLevels.append((accepted, rmsLevel(pcm)))
         return appendDenoised(clean)
     }
 
     /// ノイズ除去の出力を設定レートへ揃え、ゲインを掛けて書く。
+    ///
+    /// ゲートへ渡す判定値は「いま出てきた音を含む入力から、最後に渡した入力まで」の除去前 RMS の
+    /// 最大値に、手動ゲインを掛けたもの（オフの経路もゲイン後の音で判定するため）。出てくる音は
+    /// 入力より 20〜30ms 遅れるので、最大値を取ると、開くのはその音より早く、閉じるのはその音が
+    /// 出きった後になり、声の頭も尻も切れない。何も出てこなかった回の入力も次の判定に残る。
+    ///   - 無音埋め … 補った無音の RMS は 0。一緒に押し出される直前の音のぶんで判定し、それが
+    ///     出きった後は 0 になる（オフと同じく、長い欠落の間に閉じる）。
+    ///   - flush   … 新しい入力は無いので、まだ出きっていない入力のぶんで判定する。
     @discardableResult
     private func appendDenoised(_ clean: AVAudioPCMBuffer) -> Float? {
-        guard clean.frameLength > 0, let out = outNorm?.convert(clean) else { return nil }
+        guard clean.frameLength > 0 else { return nil }
+        emitted += Int64(clean.frameLength)
+        guard let out = outNorm?.convertOrFail(clean) else {
+            markUnwritten(outputFrames(Int64(clean.frameLength)))
+            return nil
+        }
+        guard out.frameLength > 0 else { return nil }
+        let before = gain.current
         let level = applyGainAndLevel(out, gain)
-        appendBuffer(out)
+        // ゲインがチャンク内で変わるときは大きいほうを使う（声を切らない側）。
+        let gateRMS = inputLevels.reduce(0) { max($0, $1.rms) } * max(before, gain.current)
+        inputLevels.removeAll { $0.end <= emitted }
+        // 前に書けなかったぶんを先に補う。補えないうちに書くと、この音が前へずれる。
+        if !refillUnwritten(gateRMS: gateRMS) || !appendBuffer(out, gateRMS: gateRMS) {
+            markUnwritten(Int64(out.frameLength))
+        }
         return level
+    }
+
+    /// laneRate 単位のフレーム数を設定レート単位へ直す。
+    private func outputFrames(_ count: Int64) -> Int64 {
+        Int64((Double(count) * Double(sampleRate) / Double(laneRate)).rounded())
+    }
+
+    private func markUnwritten(_ count: Int64) {
+        guard count > 0 else { return }
+        if unwritten == 0, refilled == 0 {
+            logErr("⚠ \(label): ノイズ除去後の音を書き込めませんでした（同じ長さの無音で補います）。")
+        }
+        unwritten += count
+    }
+
+    /// 書けなかったぶんを同じ長さの無音で補い、以降の音の位置を保つ。補いきれたら true。
+    /// ゲートの判定値は次に書く音のものを使う（ここで閉じると次の声の頭が切れるため）。
+    private func refillUnwritten(gateRMS: Float) -> Bool {
+        while unwritten > 0 {
+            let n = min(Int64(sampleRate), unwritten)
+            guard let fmt = outNorm?.targetFormat,
+                  let buf = silentBuffer(fmt, frames: AVAudioFrameCount(n)),
+                  appendBuffer(buf, gateRMS: gateRMS) else { return false }
+            unwritten -= n
+            refilled += n
+        }
+        return true
     }
 
     /// **届いたデータから入力レートを実測し、ラベルが違っていたら直す。**
@@ -1169,21 +1239,30 @@ final class CaptureLane {
         var remaining = count
         while remaining > 0 {
             let n = AVAudioFrameCount(min(Int64(laneRate), remaining))
-            guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: n) else { return }
-            buf.frameLength = n
-            let abl = UnsafeMutableAudioBufferListPointer(buf.mutableAudioBufferList)
-            for b in abl { if let d = b.mData { memset(d, 0, Int(b.mDataByteSize)) } }
+            guard let buf = silentBuffer(fmt, frames: n) else { return }
             if let denoiser { denoiseAndAppend(buf, denoiser) } else { appendBuffer(buf) }
             paddedFrames += Int64(n)
             remaining -= Int64(n)
         }
     }
 
-    private func appendBuffer(_ buf: AVAudioPCMBuffer) {
+    private func silentBuffer(_ fmt: AVAudioFormat, frames n: AVAudioFrameCount) -> AVAudioPCMBuffer? {
+        guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: n) else { return nil }
+        buf.frameLength = n
+        let abl = UnsafeMutableAudioBufferListPointer(buf.mutableAudioBufferList)
+        for b in abl { if let d = b.mData { memset(d, 0, Int(b.mDataByteSize)) } }
+        return buf
+    }
+
+    /// 書けたら true。書き込みに失敗したとき、ノイズ除去なしでは位置（frames）だけ進める。
+    /// ノイズ除去ありでは進めず、呼び出し側が次の機会に無音で補う。
+    @discardableResult
+    private func appendBuffer(_ buf: AVAudioPCMBuffer, gateRMS: Float? = nil) -> Bool {
         let pts = CMTime(value: frames, timescale: CMTimeScale(sampleRate))
-        guard let sb = makeAudioSampleBuffer(from: buf, pts: pts) else { return }
-        box?.append(sb)
-        frames += Int64(buf.frameLength)
+        guard let sb = makeAudioSampleBuffer(from: buf, pts: pts) else { return false }
+        let written = box?.append(sb, gateRMS: gateRMS) ?? true
+        if written || denoiser == nil { frames += Int64(buf.frameLength) }
+        return written
     }
 
     /// 残りを処理しきってから統計を返す（stop 後に呼ぶ）。
@@ -1191,16 +1270,31 @@ final class CaptureLane {
         queue.sync {
             guard let denoiser, !flushed else { return }
             flushed = true
-            if let rest = denoiser.flush() { appendDenoised(rest) }
+            if let rest = denoiser.flush() {
+                appendDenoised(rest)
+            } else {
+                markUnwritten(outputFrames(accepted - emitted))
+            }
+            _ = refillUnwritten(gateRMS: 0)
         }
         pendingLock.lock(); let dropped = droppedBuffers; pendingLock.unlock()
         let elapsed = lastHost > baseHost ? AVAudioTime.seconds(forHostTime: lastHost &- baseHost) : 0
         // 補完量は frames と同じ設定レート単位で返す（報告側が設定レートで秒に直すため）。
-        let padded = denoiser == nil ? paddedFrames : paddedFrames * Int64(sampleRate) / Int64(laneRate)
-        return LaneStats(frames: frames, padded: padded, dropped: dropped,
+        // 最後まで書けなかったぶんも、欠落として両方に含める。
+        let padded = denoiser == nil ? paddedFrames : outputFrames(paddedFrames) + refilled + unwritten
+        return LaneStats(frames: frames + unwritten, padded: padded, dropped: dropped,
                          elapsed: elapsed, formatChanges: formatChanges,
                          inputRate: elapsed > 0 ? Double(totalInputFrames) / elapsed : 0,
                          labeledRate: srcRateOverride > 0 ? srcRateOverride : (rawFormat?.sampleRate ?? 0))
+    }
+}
+
+/// Float32 バッファの RMS（全チャンネル平均）。
+func rmsLevel(_ buf: AVAudioPCMBuffer) -> Float {
+    guard let data = buf.floatChannelData else { return 0 }
+    let chans = (0..<Int(buf.format.channelCount)).map { data[$0] }
+    return withExtendedLifetime(buf) {
+        NoiseGate.rms(chans, frames: Int(buf.frameLength), stride: buf.stride)
     }
 }
 
