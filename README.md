@@ -14,9 +14,9 @@ Electron/Chromium alone cannot reliably capture macOS system audio, so recording
 is handled by a small external helper, `sysrec`, written in Swift on top of
 Apple's **Core Audio process taps**. The plugin runs it as a subprocess and treats the
 filesystem (`~/.meeting-recorder/`) as the source of truth, so an in-progress
-recording survives an Obsidian reload or crash. The plugin never ships or
-downloads a prebuilt binary; you build `sysrec` from the source in this
-repository (see [Installation](#installation)).
+recording survives an Obsidian reload or crash. `sysrec` is not bundled with the
+plugin: download it from the release in the doctor panel, or build it from the
+source in this repository (see [Installation](#installation)).
 
 ## Features
 
@@ -28,6 +28,9 @@ repository (see [Installation](#installation)).
   `remix` recovery if mixing fails and rescue-by-rename if only one side exists.
 - **Live mic waveform** and an always-on-top mini control window so you can stop
   the recording without leaving your meeting app.
+- **Microphone noise reduction** (on/off): reduces steady background noise such as
+  air conditioning. Off by default on macOS, on by default on Windows; the setting
+  is stored separately for each OS. See [Noise reduction](#noise-reduction).
 - **Embed on stop**: insert `![[recording.m4a]]` into a note you choose.
 - **Local transcription** with the bundled-at-build-time
   [whisper.cpp](https://github.com/ggerganov/whisper.cpp) (fully offline).
@@ -38,7 +41,8 @@ repository (see [Installation](#installation)).
 
 - **macOS** with Core Audio process taps (macOS 14.4+; developed on macOS 15/26,
   Apple Silicon). Desktop only.
-- **Xcode command line tools** (`swiftc`) to build the `sysrec` helper.
+- **Xcode command line tools** (`swiftc` and `clang`), only if you build the
+  `sysrec` helper from source.
 - Optional, for transcription: `whisper-cpp` (`brew install whisper-cpp`) or a
   local build via `npm run build-whisper`, plus a ggml model (downloadable from
   the doctor panel).
@@ -54,8 +58,8 @@ repository (see [Installation](#installation)).
 ## Installation
 
 This plugin is distributed outside the official community store (it relies on a
-native macOS helper), so install it with **BRAT** or from source. Either way you
-still build the `sysrec` helper once.
+native macOS helper), so install it with **BRAT** or from source. On macOS you
+also need the `sysrec` helper: download it (BRAT) or build it (from source).
 
 ### Via BRAT (recommended)
 
@@ -111,6 +115,25 @@ path, and the doctor clears any quarantine attribute after download.
 You can also right-click any note in the file explorer and choose
 **"ここに会議録音を埋め込む"** to start a recording that embeds into that note.
 
+### Noise reduction
+
+Turn it on or off with **"マイクのノイズリダクション"** in the settings, or
+**"ノイズ低減"** under "詳細設定" in the recording view. Changes apply from the next
+recording.
+
+- **macOS** uses [RNNoise](https://github.com/xiph/rnnoise) inside `sysrec` and needs
+  a `sysrec` version that supports it. With an older one, recording still works
+  without noise reduction and a notice tells you so; update it with
+  **"sysrec を取得"** in the doctor panel.
+- **Windows** uses Chromium's built-in noise suppression. Even when it is off,
+  processing in the microphone driver may remain.
+- Only the microphone is processed. Other participants' voices that leak from your
+  speakers into the microphone are not removed.
+- On macOS, the live monitor (試聴) does not reflect this setting.
+- If you speak quietly in loud noise, parts of your voice may be lost and the
+  transcript may get worse. If quiet speech is cut off, lower the microphone noise
+  gate ("マイクゲート").
+
 ## Troubleshooting
 
 Run **Diagnostics (doctor)** from the plugin settings first — it reports the most
@@ -135,6 +158,13 @@ npm run dev              # esbuild watch (emits main.js at the repo root)
 npm run build            # type-check + production build
 npm run lint             # eslint (mirrors Obsidian's release checks)
 npm run test:e2e         # fake-binary end-to-end tests (no real recording)
+npm run test:dsp         # noise-reduction unit tests (requires a C compiler)
+```
+
+`test:dsp` is skipped when no C compiler is available. Run it in Docker instead:
+
+```sh
+docker run --rm --network none -v "$PWD":/w -w /w node:20 sh test/mic-denoise.sh
 ```
 
 Symlink into a test vault for hot-reload development:
@@ -159,3 +189,5 @@ The full design (Japanese) is in `リモート会議録音プラグイン 設計
 ## License
 
 [MIT](LICENSE) © Ryukyu HUB Inc.
+
+`sysrec` includes RNNoise (BSD). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -9,6 +9,7 @@
 // 使い方:
 //   録音:  sysrec --out <path> [--source both|system|mic] [--mic-device <uid>]
 //                 [--samplerate 48000] [--channels 2] [--agc on|off]
+//                 [--mic-denoise on|off]
 //                 [--status-file <path>] [--pidfile <path>]
 //   ミックス: sysrec mix --in <a.m4a> --in <b.m4a> --out <out.m4a>
 //             [--agc on|off] [--normalize on|off] [--channels 1|2] [--samplerate 48000]
@@ -16,6 +17,7 @@
 //               --channels 1 で L/R 平均のモノラル出力）
 //
 // レベル処理:
+//   マイク   … --mic-denoise on のとき、下の処理より前にノイズ除去（RNNoise・既定オフ）
 //   録音時   … ソース別 AGC（自動レベル調整・目標 -20 dBFS）+ 簡易リミッター（--agc off で無効）
 //   ミックス … トラック別 AGC → 加算 → ラウドネス正規化（目標 -16 dBFS、--normalize off で無効）
 //             → ルックアヘッドリミッター（シーリング -1 dBFS・常時有効）
@@ -65,6 +67,9 @@ final class Emitter {
 /// **CLI 契約を壊す変更を入れたらここを上げる**（新引数の追加だけなら据え置きでよい）。
 /// abi 2 = タップ方式のシステム音取り込み＋control/level ファイル＋normalize サブコマンド。
 let sysrecAbi = 2
+/// abi を上げずに足した機能の申告（`--version` の features）。古いバイナリは知らない引数を
+/// 黙って無視するため、プラグインはこの名前の有無で引数を渡せるかを判定する。
+let sysrecFeatures = ["mic-denoise"]
 // sysrecVersion は build.sh が manifest.json から Version.generated.swift へ書き出す。
 // 手書き定数だと更新を忘れる（0.9.0・0.10.0 と 2 回続けて 0.8.0 のまま出荷し、
 // 「sysrec を取得」で入れ替えても版数が変わらず更新できたか判別できなかった）。
@@ -104,6 +109,8 @@ struct Options {
     // システム音のノイズゲート。既定オフ（相手の声を切らないため）。
     var sysGate: Bool = false
     var sysGateDb: Double = -40
+    // マイクのノイズ除去（RNNoise）。既定オフ。
+    var micDenoise: Bool = false
 }
 
 func parseRecordArgs(_ argv: [String]) -> Options {
@@ -133,6 +140,7 @@ func parseRecordArgs(_ argv: [String]) -> Options {
             let v = next()
             if v == "off" { o.sysGate = false }
             else if let db = Double(v) { o.sysGate = true; o.sysGateDb = db }
+        case "--mic-denoise": o.micDenoise = (next() == "on")
         case "--tmp": _ = next() // 予約（現状未使用）
         default: break
         }
@@ -333,15 +341,20 @@ func makeAudioSampleBuffer(from pcm: AVAudioPCMBuffer, pts: CMTime) -> CMSampleB
 /// 入力フォーマットを目標（sampleRate/channels・Float32・interleaved）へ変換する。
 /// 目標と同一なら素通し。SCK 時代は cfg.sampleRate/channelCount で目標形式を直接得ていたので、
 /// タップ/エンジンの native 形式をここで揃えて下流の挙動を不変にする。
+/// レートとチャンネル数が同じなら並び（インターリーブか）を見ずに素通しする点に注意。
+/// strict=true なら並びとサンプル形式も目標どおりのときだけ素通しする（ノイズ除去の入力用）。
 final class FormatNormalizer {
     let targetFormat: AVAudioFormat
     private let converter: AVAudioConverter?
-    init?(from src: AVAudioFormat, sampleRate: Double, channels: AVAudioChannelCount) {
+    init?(from src: AVAudioFormat, sampleRate: Double, channels: AVAudioChannelCount,
+          strict: Bool = false) {
         guard let target = AVAudioFormat(
             commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
             channels: channels, interleaved: true) else { return nil }
         targetFormat = target
-        if src.sampleRate == target.sampleRate && src.channelCount == target.channelCount {
+        let layoutOK = !strict || (src.commonFormat == .pcmFormatFloat32
+            && (src.isInterleaved || src.channelCount == 1))
+        if src.sampleRate == target.sampleRate && src.channelCount == target.channelCount && layoutOK {
             converter = nil
         } else {
             converter = AVAudioConverter(from: src, to: target)
@@ -899,6 +912,11 @@ struct LaneStats {
 /// ここでは各バッファの実時刻（ホスト時間）を基準に位置を決め、遅れているぶんは
 /// 無音で埋める。こうすると取りこぼしても「その区間が無音になる」だけで済み、
 /// system と mic の同期も保たれる。
+///
+/// ノイズ除去（denoiser）を渡すと「48kHz へ変換 → ノイズ除去 → 設定レートへ変換 → ゲイン」の
+/// 順に通す。ノイズ除去は数十 ms ぶんの音を抱えるので、書き込み数は常に実時刻より遅れる。
+/// 遅れの判定を書き込み数で行うと、抱えているだけの音を取りこぼしと誤認して無音を挟み、
+/// 以降がずれる。そのため判定は「受け入れた数」（accepted）で行い、補う無音も同じ経路へ通す。
 final class CaptureLane {
     private let box: WriterBox?
     private let gain: ManualGain
@@ -907,8 +925,18 @@ final class CaptureLane {
     private let label: String
     private let onLevel: (Float) -> Void
     private let queue: DispatchQueue
+    /// ノイズ除去（nil＝掛けない）と、その出力を設定レートへ揃える変換。
+    /// 抱えている音を失わないよう、入力の形式が変わっても作り直さない。
+    private let denoiser: MicDenoiser?
+    private let outNorm: FormatNormalizer?
+    /// 無音埋めを判定する時間軸のレート（ノイズ除去ありなら 48000、なしなら設定レート）。
+    private let laneRate: Int
 
     // 以下はすべて queue 上でのみ触る
+    /// ノイズ除去へ渡した総フレーム数（laneRate 単位・補った無音を含む）。
+    private var accepted: Int64 = 0
+    /// ノイズ除去の残りを吐き出し終えたか。以降に届いたバッファは書かない。
+    private var flushed = false
     private var norm: FormatNormalizer?
     private var normSrc: AVAudioFormat?
     private var frames: Int64 = 0
@@ -951,13 +979,19 @@ final class CaptureLane {
     ]
 
     init(box: WriterBox?, gainDb: Double, sampleRate: Int, channels: Int, label: String,
-         onLevel: @escaping (Float) -> Void) {
+         denoiser: MicDenoiser? = nil, onLevel: @escaping (Float) -> Void) {
         self.box = box
         self.gain = ManualGain(db: gainDb)
         self.sampleRate = sampleRate
         self.channels = channels
         self.label = label
         self.onLevel = onLevel
+        self.denoiser = denoiser
+        self.outNorm = denoiser.flatMap {
+            FormatNormalizer(from: $0.format, sampleRate: Double(sampleRate),
+                             channels: $0.format.channelCount)
+        }
+        self.laneRate = denoiser == nil ? sampleRate : Int(MIC_DENOISE_RATE)
         self.queue = DispatchQueue(label: "sysrec.lane.\(label)", qos: .userInitiated)
     }
 
@@ -981,6 +1015,7 @@ final class CaptureLane {
     }
 
     private func process(_ input: AVAudioPCMBuffer, _ hostTime: UInt64) {
+        guard !flushed else { return }
         trackInputRate(input, hostTime)
         let pcm = relabeled(input) ?? input
         if norm == nil || normSrc != pcm.format {
@@ -993,8 +1028,9 @@ final class CaptureLane {
                 }
             }
             selfRelabel = false
-            norm = FormatNormalizer(from: pcm.format, sampleRate: Double(sampleRate),
-                                    channels: AVAudioChannelCount(max(1, channels)))
+            norm = FormatNormalizer(from: pcm.format, sampleRate: Double(laneRate),
+                                    channels: AVAudioChannelCount(max(1, channels)),
+                                    strict: denoiser != nil)
             normSrc = pcm.format
         }
         guard let out = norm?.convert(pcm), out.frameLength > 0 else { return }
@@ -1003,12 +1039,33 @@ final class CaptureLane {
 
         // 実時刻に対して書き込みが遅れていれば、そのぶんを無音で埋めてから書く。
         let elapsed = AVAudioTime.seconds(forHostTime: hostTime &- baseHost)
-        let expected = Int64(elapsed * Double(sampleRate))
-        let gap = expected - frames
-        if gap > Int64(Self.padThresholdSec * Double(sampleRate)) { padSilence(gap) }
+        let expected = Int64(elapsed * Double(laneRate))
+        let gap = expected - (denoiser == nil ? frames : accepted)
+        if gap > Int64(Self.padThresholdSec * Double(laneRate)) { padSilence(gap) }
 
-        onLevel(applyGainAndLevel(out, gain))
+        if let denoiser {
+            if let level = denoiseAndAppend(out, denoiser) { onLevel(level) }
+        } else {
+            onLevel(applyGainAndLevel(out, gain))
+            appendBuffer(out)
+        }
+    }
+
+    /// ノイズ除去を通し、出てきたぶんを書く。戻り値はその RMS（まだ何も出てこなければ nil）。
+    @discardableResult
+    private func denoiseAndAppend(_ pcm: AVAudioPCMBuffer, _ denoiser: MicDenoiser) -> Float? {
+        guard let clean = denoiser.process(pcm) else { return nil }
+        accepted += Int64(pcm.frameLength)
+        return appendDenoised(clean)
+    }
+
+    /// ノイズ除去の出力を設定レートへ揃え、ゲインを掛けて書く。
+    @discardableResult
+    private func appendDenoised(_ clean: AVAudioPCMBuffer) -> Float? {
+        guard clean.frameLength > 0, let out = outNorm?.convert(clean) else { return nil }
+        let level = applyGainAndLevel(out, gain)
         appendBuffer(out)
+        return level
     }
 
     /// **届いたデータから入力レートを実測し、ラベルが違っていたら直す。**
@@ -1106,17 +1163,17 @@ final class CaptureLane {
         return out
     }
 
-    /// 取りこぼした区間を無音で埋める（1 秒ずつ）。
+    /// 取りこぼした区間を無音で埋める（1 秒ずつ）。count は laneRate 単位。
     private func padSilence(_ count: Int64) {
         guard let fmt = norm?.targetFormat else { return }
         var remaining = count
         while remaining > 0 {
-            let n = AVAudioFrameCount(min(Int64(sampleRate), remaining))
+            let n = AVAudioFrameCount(min(Int64(laneRate), remaining))
             guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: n) else { return }
             buf.frameLength = n
             let abl = UnsafeMutableAudioBufferListPointer(buf.mutableAudioBufferList)
             for b in abl { if let d = b.mData { memset(d, 0, Int(b.mDataByteSize)) } }
-            appendBuffer(buf)
+            if let denoiser { denoiseAndAppend(buf, denoiser) } else { appendBuffer(buf) }
             paddedFrames += Int64(n)
             remaining -= Int64(n)
         }
@@ -1131,10 +1188,16 @@ final class CaptureLane {
 
     /// 残りを処理しきってから統計を返す（stop 後に呼ぶ）。
     func drain() -> LaneStats {
-        queue.sync {}
+        queue.sync {
+            guard let denoiser, !flushed else { return }
+            flushed = true
+            if let rest = denoiser.flush() { appendDenoised(rest) }
+        }
         pendingLock.lock(); let dropped = droppedBuffers; pendingLock.unlock()
         let elapsed = lastHost > baseHost ? AVAudioTime.seconds(forHostTime: lastHost &- baseHost) : 0
-        return LaneStats(frames: frames, padded: paddedFrames, dropped: dropped,
+        // 補完量は frames と同じ設定レート単位で返す（報告側が設定レートで秒に直すため）。
+        let padded = denoiser == nil ? paddedFrames : paddedFrames * Int64(sampleRate) / Int64(laneRate)
+        return LaneStats(frames: frames, padded: padded, dropped: dropped,
                          elapsed: elapsed, formatChanges: formatChanges,
                          inputRate: elapsed > 0 ? Double(totalInputFrames) / elapsed : 0,
                          labeledRate: srcRateOverride > 0 ? srcRateOverride : (rawFormat?.sampleRate ?? 0))
@@ -1192,6 +1255,14 @@ final class Capture {
     }
 
     func start() {
+        // ノイズ除去はマイクだけに掛ける。用意できなければ掛けずに録音を続ける。
+        var denoiser: MicDenoiser?
+        if opt.micDenoise, opt.source != "system" {
+            denoiser = MicDenoiser(channels: AVAudioChannelCount(max(1, opt.channels)))
+            if denoiser == nil {
+                logErr("⚠ マイク: ノイズリダクションを開始できませんでした（掛けずに録音を続けます）。")
+            }
+        }
         // lane は capturer より先に用意する（最初のバッファを取りこぼさないため）。
         if opt.source != "mic" {
             sysLane = CaptureLane(box: sysBox, gainDb: opt.systemGainDb, sampleRate: opt.sampleRate,
@@ -1201,7 +1272,7 @@ final class Capture {
         }
         if opt.source != "system" {
             micLane = CaptureLane(box: micBox, gainDb: opt.micGainDb, sampleRate: opt.sampleRate,
-                                  channels: opt.channels, label: "マイク") { [weak self] v in
+                                  channels: opt.channels, label: "マイク", denoiser: denoiser) { [weak self] v in
                 self?.storeLevel(v, isSystem: false)
             }
         }
@@ -1232,6 +1303,7 @@ final class Capture {
             "source": opt.source,
             "ts": ISO.string(from: Date()),
             "pid": Int(getpid()),
+            "micDenoise": denoiser != nil, // 要求ではなく実際に掛かっているか
         ])
     }
 
@@ -1565,7 +1637,8 @@ struct SysRec {
         // バージョン申告（プラグインの互換チェック用）。古いバイナリはこれを知らないので
         // die(1) で落ちる＝「応答が無い＝古い」と判定できる。
         if argv.first == "--version" || argv.first == "version" {
-            let line: [String: Any] = ["abi": sysrecAbi, "version": sysrecVersion]
+            let line: [String: Any] = ["abi": sysrecAbi, "version": sysrecVersion,
+                                       "features": sysrecFeatures]
             if let d = try? JSONSerialization.data(withJSONObject: line, options: [.sortedKeys]),
                let s = String(data: d, encoding: .utf8) {
                 print(s)

@@ -96,8 +96,10 @@ class DarwinBackend implements RecorderBackend {
 
   constructor(private readonly deps: BackendDeps) {}
 
-  start(opts: StartOptions): Promise<StartResult> {
-    return startRecording(this.deps.getCtx(), opts);
+  async start(opts: StartOptions): Promise<StartResult> {
+    const r = await startRecording(this.deps.getCtx(), opts);
+    if (r.notice) this.deps.notify(r.notice);
+    return r;
   }
 
   stop(id: string): Promise<TerminalEvent> {

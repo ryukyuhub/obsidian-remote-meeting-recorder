@@ -8,6 +8,8 @@
 #      目標ラウドネス（-14 dBFS 近傍）に収まること。
 #   2. 録音中に既定出力デバイスを切り替えても、システム音の取り込みが追従して
 #      続くこと（2026-07-24 の実障害の回帰テスト）。
+#   3. マイクのノイズリダクション（--mic-denoise）がノイズだけを下げて声を残し、
+#      取りこぼしの誤判定（無音の挟み込み）を起こさないこと。
 #
 # 実行上の注意:
 #   - トーンを実再生し、音量・既定出力デバイスを一時的に変更する（終了時に復元）。
@@ -29,7 +31,7 @@ say_result() { # $1=ok|ng $2=label $3=detail
 
 # ---- 前提チェック --------------------------------------------------
 [ "$(uname)" = "Darwin" ] || { echo "macOS 専用です"; exit 1; }
-for c in ffmpeg ffprobe afplay swiftc; do
+for c in ffmpeg ffprobe afplay say swiftc; do
   command -v "$c" >/dev/null || { echo "$c が必要です"; exit 1; }
 done
 [ -x "$BIN" ] || { echo "sysrec がありません。先に: npm run build-sysrec"; exit 1; }
@@ -163,6 +165,84 @@ else
   else
     say_result ng "post-switch-audio" "(切替後の区間 mean ${post:-計測不能} dBFS / 期待 > -35)"
   fi
+fi
+
+# ---- 3) マイクのノイズリダクション（Issue #13）----------------------
+# トーンはノイズとして消され得るため、読み上げ音声＋雑音を使う。
+# 音源は「雑音だけ 5 秒 → 雑音＋読み上げ」。録音の先頭と再生の先頭は 1 秒前後ずれるので、
+# 雑音区間は 2.5〜4.5 秒、読み上げ区間は 7.5〜10.5 秒の、余裕を持たせた範囲で測る。
+echo
+echo "[3] マイクのノイズリダクション（雑音＋読み上げを 12 秒録音 × 4）"
+
+# $1=label $2=on|off $3=samplerate $4=channels
+record_denoise() {
+  local base="$WORK/$1"
+  local args=(--out "$base.m4a" --source mic --samplerate "$3" --channels "$4"
+              --agc off --mic-gate off --status-file "$base.status" --pidfile "$base.pid")
+  [ "$2" = on ] && args+=(--mic-denoise on)
+  [ -n "$MIC_UID" ] && args+=(--mic-device "$MIC_UID")
+  : > "$base.status"
+  "$BIN" "${args[@]}" 1>/dev/null 2>"$base.log" &
+  local pid=$!
+  sleep 1
+  afplay "$WORK/speech-noise.wav" >/dev/null 2>&1 &
+  local ap=$!
+  sleep 11
+  kill -TERM "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; kill "$ap" 2>/dev/null
+}
+
+# オフの録音（$OFF_*）と比べる。$1=label $2=samplerate $3=channels
+check_denoise() {
+  local base="$WORK/$1" noise speech fmt
+  if grep -q '"micDenoise":true' "$base.status"; then say_result ok "$1 started" "(micDenoise=true)";
+  else say_result ng "$1 started" "(micDenoise=true の申告なし: $(head -1 "$base.log"))"; fi
+
+  fmt=$(ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate,channels \
+        -of csv=p=0 "$base.m4a" 2>/dev/null)
+  if [ "$fmt" = "$2,$3" ]; then say_result ok "$1 format" "($fmt)";
+  else say_result ng "$1 format" "(${fmt:-計測不能} / 期待 $2,$3)"; fi
+
+  noise=$(mean_of "$base.m4a" 2.5 2); speech=$(mean_of "$base.m4a" 7.5 3)
+  if [ -z "$noise" ] || [ -z "$speech" ] || [ -z "$OFF_NOISE" ] || [ -z "$OFF_SPEECH" ]; then
+    say_result ng "$1 level" "(計測不能)"; return
+  fi
+  if awk -v a="$noise" -v b="$OFF_NOISE" 'BEGIN{exit !(a <= b - 6)}'; then
+    say_result ok "$1 noise" "(雑音 ${OFF_NOISE} → ${noise} dBFS)"
+  else
+    say_result ng "$1 noise" "(雑音 ${OFF_NOISE} → ${noise} dBFS / 期待 6dB 以上の低下)"
+  fi
+  if awk -v a="$speech" -v b="$OFF_SPEECH" 'BEGIN{exit !(a >= b - 6)}'; then
+    say_result ok "$1 speech" "(読み上げ ${OFF_SPEECH} → ${speech} dBFS)"
+  else
+    say_result ng "$1 speech" "(読み上げ ${OFF_SPEECH} → ${speech} dBFS / 期待 低下 6dB 以内)"
+  fi
+
+  # 遅延ぶんを取りこぼしと誤認すると、短い録音でも必ず 1 回は無音で補完される。
+  if ! grep -q "マイク: 取りこぼし" "$base.log"; then
+    say_result ok "$1 padding" "(無音の補完なし)"
+  elif [ "$OFF_PADDED" = 1 ]; then
+    echo "  - 判定保留: $1 padding（オフの録音でも取りこぼしがあり、この環境では区別できない）"
+  else
+    say_result ng "$1 padding" "($(grep "マイク: 取りこぼし" "$base.log" | head -1))"
+  fi
+}
+
+if ! "$BIN" --version | grep -q '"mic-denoise"'; then
+  say_result ng "denoise-feature" "(--version に mic-denoise がない＝古い sysrec。npm run build-sysrec で作り直す)"
+elif ! say -o "$WORK/speech.aiff" "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20" \
+  || ! ffmpeg -v error -i "$WORK/speech.aiff" -f lavfi -i "anoisesrc=d=20:c=pink:a=0.15:r=48000:s=1" \
+       -filter_complex "[0:a]aresample=48000,adelay=5000:all=1[s];[1:a][s]amix=inputs=2:duration=first:normalize=0[m]" \
+       -map "[m]" -t 20 -c:a pcm_s16le "$WORK/speech-noise.wav" -y; then
+  say_result ng "denoise-fixture" "(音源を作れない)"
+else
+  record_denoise denoise_off off 48000 1
+  OFF_NOISE=$(mean_of "$WORK/denoise_off.m4a" 2.5 2)
+  OFF_SPEECH=$(mean_of "$WORK/denoise_off.m4a" 7.5 3)
+  OFF_PADDED=0; grep -q "マイク: 取りこぼし" "$WORK/denoise_off.log" && OFF_PADDED=1
+  # 48000 は素通し、24000 / 16000 はノイズ除去の後にレート変換が入る経路。
+  record_denoise denoise_on_48k_mono on 48000 1;   check_denoise denoise_on_48k_mono 48000 1
+  record_denoise denoise_on_24k_mono on 24000 1;   check_denoise denoise_on_24k_mono 24000 1
+  record_denoise denoise_on_16k_stereo on 16000 2; check_denoise denoise_on_16k_stereo 16000 2
 fi
 
 echo

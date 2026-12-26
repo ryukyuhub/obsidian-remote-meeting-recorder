@@ -1,6 +1,6 @@
 // DspKit.swift — レベル処理 DSP の一枚板（リファクタ調査 R5 で sysrec.swift から分割）。
 //
-// ここにあるのは「音をどう補正するか」だけ: AGC / 手動ゲイン / リミッター / ノイズゲート /
+// ここにあるのは「音をどう補正するか」だけ: ノイズ除去 / AGC / 手動ゲイン / リミッター / ノイズゲート /
 // 仕上げ正規化（loudnessGain）とその仕様定数（NormSpec）。デバイスやファイル I/O には依存しない。
 // 定数は TypeScript 側（src/recorder/agc.ts）と二重実装であり、`sysrec dsp-spec` の申告を
 // E2E の契約テストが突き合わせて一致を保証する（設計書 §4.5）。
@@ -17,6 +17,55 @@ enum NormSpec {
     static let maxGain: Float = 8.0       // +18 dB
     static let silenceRMS: Float = 0.0002 // -74 dBFS 未満は素通し
     static let ceiling: Float = 0.891     // 仕上げリミッターのシーリング（-1 dBFS）
+}
+
+// ============================================================
+// マイクのノイズ除去（RNNoise）
+// ============================================================
+
+/// マイクのノイズ除去。フレーム分割・端数・遅延補正・2ch の分離は C 側（mic_denoise.h）が
+/// 受け持ち、ここは AVAudioPCMBuffer の受け渡しだけを行う。
+/// 渡したフレーム数と返るフレーム数はその場では一致しない（flush まで含めた合計が一致する）。
+final class MicDenoiser {
+    /// 入出力の形式（48kHz・Float32・インターリーブ）。
+    let format: AVAudioFormat
+    private let handle: OpaquePointer
+
+    init?(channels: AVAudioChannelCount) {
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: Double(MIC_DENOISE_RATE),
+            channels: channels, interleaved: true),
+              let handle = mic_denoise_create(Int32(channels)) else { return nil }
+        self.format = format
+        self.handle = handle
+    }
+
+    deinit { mic_denoise_destroy(handle) }
+
+    /// 処理できたぶんを返す（まだ何も出てこなければ frameLength は 0）。
+    /// 形式が違う・メモリを確保できないときは何も受け取らずに nil。
+    func process(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let frames = Int32(input.frameLength)
+        guard input.format.channelCount == format.channelCount,
+              input.format.isInterleaved || input.format.channelCount == 1,
+              let src = input.floatChannelData?[0],
+              let out = AVAudioPCMBuffer(
+                pcmFormat: format, frameCapacity: AVAudioFrameCount(mic_denoise_max_out(frames))),
+              let dst = out.floatChannelData?[0] else { return nil }
+        out.frameLength = withExtendedLifetime(input) {
+            AVAudioFrameCount(mic_denoise_process(handle, src, frames, dst))
+        }
+        return out
+    }
+
+    /// 抱えている残りをすべて返す（録音の終わりに 1 回だけ呼ぶ）。
+    func flush() -> AVAudioPCMBuffer? {
+        guard let out = AVAudioPCMBuffer(
+            pcmFormat: format, frameCapacity: AVAudioFrameCount(MIC_DENOISE_MAX_FLUSH)),
+              let dst = out.floatChannelData?[0] else { return nil }
+        out.frameLength = AVAudioFrameCount(mic_denoise_flush(handle, dst))
+        return out
+    }
 }
 
 // ============================================================

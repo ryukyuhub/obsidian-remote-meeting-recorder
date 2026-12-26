@@ -7,11 +7,14 @@ import { binCandidates } from "../util/resolveBin";
 import {
   isSysrecCompatible,
   isSysrecOutdated,
+  micDenoiseUnsupportedMessage,
   probeSysrecVersion,
+  supportsMicDenoise,
   sysrecIncompatibleMessage,
   sysrecOutdatedMessage,
   REQUIRED_SYSREC_ABI,
 } from "../util/sysrecVersion";
+import { getMicNoiseReduction } from "../noiseReduction";
 import { getElectronRemote } from "../platform/electron";
 import { pickAudioFormat } from "../recorder/webCapture";
 import {
@@ -265,6 +268,7 @@ export async function runDoctor(ctx: RecorderContext): Promise<DoctorCheck[]> {
   //   - abi は同じだが版数が古い … 録音はできるが、sysrec 側だけに入った修正が効かない。
   //     実害あり（0.11.6 の BT 44.1kHz プツプツ修正が届かず 73 分の録音が 8.1% 無音に）。
   //     abi だけ見ていた頃はこれを ok と表示して 3 週間気付けなかったので warn で出す。
+  // マイクのノイズリダクションがオンなのに非対応の版なら、それも warn に添える。
   const sysrecVer = probeSysrecVersion(binPath);
   if (!isSysrecCompatible(sysrecVer)) {
     checks.push({
@@ -274,22 +278,23 @@ export async function runDoctor(ctx: RecorderContext): Promise<DoctorCheck[]> {
       detail: sysrecIncompatibleMessage(sysrecVer, binPath),
       fix: downloadFix,
     });
-  } else if (isSysrecOutdated(sysrecVer.version, ctx.pluginVersion)) {
-    checks.push({
-      id: "binary-version",
-      label: "sysrec バージョン",
-      status: "warn",
-      detail: sysrecOutdatedMessage(sysrecVer.version, ctx.pluginVersion, binPath),
-      fix: downloadFix,
-    });
   } else {
+    const warnings: string[] = [];
+    if (isSysrecOutdated(sysrecVer.version, ctx.pluginVersion)) {
+      warnings.push(sysrecOutdatedMessage(sysrecVer.version, ctx.pluginVersion, binPath));
+    }
+    if (getMicNoiseReduction(ctx.settings, false) && !supportsMicDenoise(sysrecVer)) {
+      warnings.push(micDenoiseUnsupportedMessage(sysrecVer));
+    }
     checks.push({
       id: "binary-version",
       label: "sysrec バージョン",
-      status: "ok",
+      status: warnings.length > 0 ? "warn" : "ok",
       detail:
+        warnings.join("\n") ||
         `v${sysrecVer.version}（abi ${sysrecVer.abi} / 要求 ${REQUIRED_SYSREC_ABI} 以上）` +
-        `・プラグイン本体 v${ctx.pluginVersion}`,
+          `・プラグイン本体 v${ctx.pluginVersion}`,
+      fix: warnings.length > 0 ? downloadFix : undefined,
     });
   }
 

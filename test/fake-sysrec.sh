@@ -1,6 +1,6 @@
 #!/bin/sh
 # sysrec 契約再現スタブ（実録音なし・E2E 用）。
-#   版数: --version → {"abi":N,"version":"..."}（プラグインの互換チェック）
+#   版数: --version → {"abi":N,"version":"...","features":[...]}（プラグインの互換チェック）
 #   録音: --out <p> --source <both|system|mic> --pidfile <p> --status-file <p> [他は無視]
 #   ミックス: mix --in <sys> --in <mic> --out <final> [--agc ...] [--channels 1|2]
 #   正規化: normalize --in <file> --out <file>（exit 3 = 変更不要でスキップ）
@@ -9,6 +9,8 @@
 #           FAKE_NORMALIZE_UNCHANGED=1（変更不要=exit 3 を再現）
 #           FAKE_STOP_GATE=<path>（停止要求後、このファイルが出来るまで終了処理を終えない）
 #           FAKE_OLD_BINARY=1（--version を知らない旧バイナリを再現）
+#           FAKE_NO_DENOISE=1（features を申告しない、ノイズリダクション非対応の版を再現）
+#           FAKE_ARGV_FILE=<path>（録音モードで受け取った引数を 1 行 1 個で書き出す）
 
 # ---- 版数申告 ----
 # 旧バイナリは --version を解さず die する。それを FAKE_OLD_BINARY で再現できるようにする。
@@ -17,9 +19,20 @@ if [ "$1" = "--version" ] || [ "$1" = "version" ]; then
     echo "sysrec: --out <path> は必須です。" >&2
     exit 1
   fi
-  echo '{"abi":2,"version":"0.6.1-fake"}'
+  if [ "$FAKE_NO_DENOISE" = "1" ]; then
+    echo '{"abi":2,"version":"0.6.1-fake"}'
+  else
+    echo '{"abi":2,"features":["mic-denoise"],"version":"0.6.1-fake"}'
+  fi
   exit 0
 fi
+
+# ---- 診断（doctor）用のプローブ ----
+if [ "$1" = "list-devices" ]; then
+  echo '[{"name":"Fake Mic","uid":"fake-mic"}]'
+  exit 0
+fi
+[ "$1" = "check-permission" ] && exit 0
 
 emit() { # $1=status-file $2=json行
   printf '%s\n' "$2"
@@ -74,6 +87,7 @@ if [ "$1" = "normalize" ]; then
 fi
 
 # ---- 録音モード ----
+[ -n "$FAKE_ARGV_FILE" ] && printf '%s\n' "$@" >"$FAKE_ARGV_FILE"
 OUT=""; SOURCE="both"; PIDFILE=""; STATUS=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -81,7 +95,7 @@ while [ $# -gt 0 ]; do
     --source) SOURCE="$2"; shift 2 ;;
     --pidfile) PIDFILE="$2"; shift 2 ;;
     --status-file) STATUS="$2"; shift 2 ;;
-    --samplerate|--channels|--agc|--mic-device) shift 2 ;;
+    --samplerate|--channels|--agc|--mic-device|--mic-denoise) shift 2 ;;
     *) shift ;;
   esac
 done

@@ -7,6 +7,7 @@ import type { SessionMeta, StartOptions } from "../types";
 import { newSessionId, writeSessionMeta } from "../state/sessionStore";
 import { resolveOutPath, StartError, type StartResult } from "./start";
 import { ensureDir } from "../util/fsx";
+import { getMicNoiseReduction } from "../noiseReduction";
 import { WebRecorder, pickAudioFormat, type WebRecorderOptions } from "./webCapture";
 
 export interface WebStartResult extends StartResult {
@@ -48,6 +49,7 @@ export async function startWebRecording(
     // AGC・手動ミキサーのどちらとも独立に効く（macOS と同じ規則）。
     micGate: ctx.settings.micNoiseGate,
     sysGate: ctx.settings.sysNoiseGate,
+    noiseSuppression: getMicNoiseReduction(ctx.settings, true),
     onTerminated: () => onTerminated(id),
     onSilence,
   });

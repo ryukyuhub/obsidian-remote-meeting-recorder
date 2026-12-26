@@ -33,6 +33,8 @@ export { WebRecorder } from "./src/recorder/webCapture";
 export { startWebRecording } from "./src/recorder/startWeb";
 export { SavingSessions } from "./src/recorder/savingSessions";
 export { levelModeOf, levelFlagsOf, levelModeHint, LEVEL_MODES } from "./src/levelMode";
+export { getMicNoiseReduction, setMicNoiseReduction, DEFAULT_MIC_NOISE_REDUCTION } from "./src/noiseReduction";
+export { runDoctor } from "./src/doctor/diagnostics";
 `;
 const result = await build({
   stdin: { contents: entry, resolveDir: repoRoot, sourcefile: "e2e-entry.ts", loader: "ts" },
@@ -48,6 +50,42 @@ const result = await build({
 const bundlePath = path.join(os.tmpdir(), `rmr-e2e-api-${process.pid}.mjs`);
 fs.writeFileSync(bundlePath, result.outputFiles[0].text);
 const api = await import(pathToFileURL(bundlePath).href);
+
+// --- 設定の読み書きと録音ビューを本物のまま動かすためのバンドル（obsidian は空のクラスで代用） ---
+const OBSIDIAN_CLASSES = [
+  "FileSystemAdapter", "FuzzySuggestModal", "ItemView", "MarkdownView", "Menu", "Modal",
+  "Notice", "Plugin", "PluginSettingTab", "Setting", "TFile",
+];
+const obsidianStub = {
+  name: "obsidian-stub",
+  setup(b) {
+    b.onResolve({ filter: /^obsidian$/ }, () => ({ path: "obsidian", namespace: "stub" }));
+    b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
+      contents:
+        OBSIDIAN_CLASSES.map((c) => `export class ${c} {}`).join("\n") +
+        "\nexport const setIcon = () => {};\nexport const normalizePath = (p) => p;",
+    }));
+  },
+};
+const uiResult = await build({
+  stdin: {
+    contents: `
+export { default as RemoteMeetingRecorderPlugin } from "./src/main";
+export { RecordingView } from "./src/ui/RecordingView";
+`,
+    resolveDir: repoRoot,
+    sourcefile: "e2e-ui-entry.ts",
+    loader: "ts",
+  },
+  bundle: true,
+  format: "esm",
+  platform: "node",
+  plugins: [obsidianStub],
+  write: false,
+});
+const uiBundlePath = path.join(os.tmpdir(), `rmr-e2e-ui-${process.pid}.mjs`);
+fs.writeFileSync(uiBundlePath, uiResult.outputFiles[0].text);
+const ui = await import(pathToFileURL(uiBundlePath).href);
 
 // --- テストユーティリティ ---
 let pass = 0;
@@ -850,26 +888,28 @@ async function testStopTimeoutKeepsRecording() {
   ok(text.includes("fake-sys") && text.includes("fake-mic"), "書き終わった両方の音声が揃う");
 }
 
-// ブラウザの録音 API を最小限のスタブに差し替えて、開始処理を通しで動かす。
-async function testWebTrackEndedWhileStarting() {
-  console.log("\n[20] Windows: 起動待ちの間に切れたトラックは録音開始の失敗にする");
-  const { ctx, recDir, paths } = makeCtx("web-start");
-  Object.assign(ctx.settings, { micNoiseGate: "off", sysNoiseGate: "off" });
-
+/**
+ * ブラウザの録音 API を最小限のスタブに差し替えて fn を実行する（開始処理を通しで動かすため）。
+ * fn に渡す env: mode（"track-ended" / "start-fails" で異常を再現）、track（最後に渡したマイクの
+ * トラック）、ctxClosed、trackSettings（getSettings の戻り値）、debugLogs（console.debug の引数）、
+ * onGetUserMedia(constraints)（例外を投げると取得失敗になる）。
+ */
+async function withWebAudioStubs(fn) {
+  const env = {
+    mode: "normal", track: null, ctxClosed: false, trackSettings: {}, debugLogs: [],
+    onGetUserMedia: () => {},
+  };
   const node = () => ({
     gain: { value: 1 }, threshold: {}, knee: {}, ratio: {}, attack: {}, release: {},
     fftSize: 256, frequencyBinCount: 128, stream: {},
     connect() {}, disconnect() {}, getFloatTimeDomainData() {}, getByteTimeDomainData() {},
   });
-  let track;
-  let ctxClosed;
-  let mode;
   class FakeAudioContext {
     state = "running";
     currentTime = 0;
     sampleRate = 48000;
     async resume() {}
-    async close() { ctxClosed = true; }
+    async close() { env.ctxClosed = true; }
   }
   for (const m of [
     "createMediaStreamDestination", "createDynamicsCompressor", "createMediaStreamSource",
@@ -879,10 +919,10 @@ async function testWebTrackEndedWhileStarting() {
     static isTypeSupported() { return true; }
     state = "inactive";
     start() {
-      if (mode === "start-fails") throw new Error("start failed");
+      if (env.mode === "start-fails") throw new Error("start failed");
       this.state = "recording";
       setTimeout(() => {
-        if (mode === "track-ended") track.readyState = "ended";
+        if (env.mode === "track-ended") env.track.readyState = "ended";
         this.onstart?.();
       }, 10);
     }
@@ -895,11 +935,13 @@ async function testWebTrackEndedWhileStarting() {
     navigator: {
       mediaDevices: {
         enumerateDevices: async () => [],
-        getUserMedia: async () => {
-          track = {
+        getUserMedia: async (constraints) => {
+          env.onGetUserMedia(constraints);
+          const track = (env.track = {
             readyState: "live", released: false, label: "",
-            stop() { this.released = true; }, addEventListener() {}, getSettings: () => ({}),
-          };
+            stop() { this.released = true; }, addEventListener() {},
+            getSettings: () => env.trackSettings,
+          });
           return { getAudioTracks: () => [track], getTracks: () => [track] };
         },
       },
@@ -909,20 +951,38 @@ async function testWebTrackEndedWhileStarting() {
   for (const [k, value] of Object.entries(stubs)) {
     Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
   }
-  const attempt = async (m) => {
-    mode = m;
-    ctxClosed = false;
-    let error = null;
-    let started = null;
-    let notified = 0;
-    try {
-      started = await api.startWebRecording(ctx, startOpts(recDir, "mic", m), () => notified++);
-    } catch (e) {
-      error = e;
-    }
-    return { error, started, notified, released: track.released, ctxClosed };
-  };
+  const originalDebug = console.debug;
+  console.debug = (...args) => env.debugLogs.push(args);
   try {
+    await fn(env);
+  } finally {
+    console.debug = originalDebug;
+    for (const [k, d] of originals) {
+      if (d) Object.defineProperty(globalThis, k, d);
+      else delete globalThis[k];
+    }
+  }
+}
+
+async function testWebTrackEndedWhileStarting() {
+  console.log("\n[20] Windows: 起動待ちの間に切れたトラックは録音開始の失敗にする");
+  const { ctx, recDir, paths } = makeCtx("web-start");
+  Object.assign(ctx.settings, { micNoiseGate: "off", sysNoiseGate: "off" });
+
+  await withWebAudioStubs(async (env) => {
+    const attempt = async (m) => {
+      env.mode = m;
+      env.ctxClosed = false;
+      let error = null;
+      let started = null;
+      let notified = 0;
+      try {
+        started = await api.startWebRecording(ctx, startOpts(recDir, "mic", m), () => notified++);
+      } catch (e) {
+        error = e;
+      }
+      return { error, started, notified, released: env.track.released, ctxClosed: env.ctxClosed };
+    };
     const normal = await attempt("normal");
     ok(normal.error === null, `前提: 切れていなければ開始できる（実際: ${normal.error?.message ?? "成功"}）`);
     await normal.started?.recorder.stop();
@@ -942,12 +1002,217 @@ async function testWebTrackEndedWhileStarting() {
       failed.error?.name === "StartError" && failed.released && left("track-ended") === left("start-fails"),
       `作りかけのファイルの扱いは既存の開始失敗と同じ（実際: ${left("track-ended")} / ${left("start-fails")} バイト）`
     );
-  } finally {
-    for (const [k, d] of originals) {
-      if (d) Object.defineProperty(globalThis, k, d);
-      else delete globalThis[k];
-    }
+  });
+}
+
+// ====================================================================
+// [21]〜[23] マイクのノイズリダクション（Issue #13）。
+async function testMicNoiseReductionSettings() {
+  console.log("\n[21] ノイズリダクションの設定: 既定値・OS 別の独立・値の無い data.json");
+  const load = async (data) => {
+    const plugin = new ui.RemoteMeetingRecorderPlugin();
+    plugin.loadData = async () => data;
+    await plugin.loadSettings();
+    return plugin.settings;
+  };
+  for (const [label, data] of [["data.json 無し", null], ["キーの無い data.json", { micNoiseGate: "-34" }]]) {
+    const s = await load(data);
+    ok(
+      s.micNoiseReductionMac === false && s.micNoiseReductionWin === true,
+      `${label}: 従来の動作になる（macOS=オフ・Windows=オン）`
+    );
   }
+  const saved = await load({ micNoiseReductionMac: true, micNoiseReductionWin: false });
+  ok(saved.micNoiseReductionMac && !saved.micNoiseReductionWin, "保存済みの値は既定値より優先する");
+
+  for (const [isWindows, on] of [[true, false], [false, true]]) {
+    const s = { ...api.DEFAULT_MIC_NOISE_REDUCTION };
+    const other = api.getMicNoiseReduction(s, !isWindows);
+    api.setMicNoiseReduction(s, isWindows, on);
+    ok(
+      api.getMicNoiseReduction(s, isWindows) === on && api.getMicNoiseReduction(s, !isWindows) === other,
+      `${isWindows ? "Windows" : "macOS"} で変えてももう片方の OS の値は変わらない`
+    );
+  }
+}
+
+/** Obsidian の createDiv / createEl などを持つ最小限の DOM 要素。 */
+function fakeElement(options = {}) {
+  const children = [];
+  const listeners = {};
+  const create = (o) => {
+    const child = fakeElement(o);
+    children.push(child);
+    return child;
+  };
+  return {
+    text: options.text ?? "", type: options.attr?.type, children, listeners,
+    createDiv: create, createSpan: create, createEl: (_tag, o) => create(o),
+    addClass() {}, addEventListener: (type, cb) => (listeners[type] = cb),
+  };
+}
+
+function testMicNoiseReductionRow() {
+  console.log("\n[21b] 録音ビュー: ノイズ低減の行（設定と直結・ロック・音源で出し分け）");
+  const isWindows = process.platform === "win32";
+  const build = (vSource, active = null) => {
+    let saves = 0;
+    const settings = { ...api.DEFAULT_MIC_NOISE_REDUCTION, micNoiseGate: "-40", sysNoiseGate: "off" };
+    const view = Object.create(ui.RecordingView.prototype);
+    view.vSource = vSource;
+    view.plugin = { settings, activeRecording: active, saveSettings: async () => void saves++ };
+    const panel = fakeElement();
+    view.buildNoiseRows(panel, active != null);
+    const flatten = (el) => [el, ...el.children.flatMap(flatten)];
+    const row = panel.children.find((r) => r.children[0].text === "ノイズ低減");
+    return {
+      settings,
+      saves: () => saves,
+      checkbox: row && flatten(row).find((el) => el.type === "checkbox"),
+    };
+  };
+
+  const idle = build("both");
+  const before = api.getMicNoiseReduction(idle.settings, isWindows);
+  ok(idle.checkbox?.checked === before && !idle.checkbox.disabled, "設定値を表示し、待機中は変更できる");
+  idle.checkbox.checked = !before;
+  idle.checkbox.listeners.change();
+  ok(
+    api.getMicNoiseReduction(idle.settings, isWindows) === !before && idle.saves() === 1,
+    "切り替えると設定に入り、すぐ保存する"
+  );
+  ok(build("mic").checkbox && !build("system").checkbox, "音源がシステム音声だけのときは出さない");
+  ok(build("system", { source: "both" }).checkbox?.disabled === true, "録音中・保存中はロックする");
+}
+
+async function testMicDenoiseArgv() {
+  console.log("\n[22] macOS: sysrec へのノイズリダクションの渡し方");
+  const { ctx, recDir, root } = makeCtx("denoise");
+  Object.assign(ctx.settings, { micNoiseGate: "-40", sysNoiseGate: "off" });
+  const argvFile = path.join(root, "argv.txt");
+  const run = async (name, source, on, { unsupported = false } = {}) => {
+    ctx.settings.micNoiseReductionMac = on;
+    // Windows 側の値を見ていないことも確かめるため、常に逆にしておく
+    ctx.settings.micNoiseReductionWin = !on;
+    process.env.FAKE_ARGV_FILE = argvFile;
+    if (unsupported) process.env.FAKE_NO_DENOISE = "1";
+    const notices = [];
+    try {
+      const backend = api.createRecorderBackend({
+        getCtx: () => ctx, notify: (m) => notices.push(m), onFinalizing: () => {}, onTerminal: () => {},
+      });
+      const { sessionId } = await backend.start(startOpts(recDir, source, name));
+      const argv = fs.readFileSync(argvFile, "utf8").trimEnd().split("\n");
+      const ev = await backend.stop(sessionId);
+      return { argv, notices, stopped: ev.event === "stopped" };
+    } finally {
+      delete process.env.FAKE_ARGV_FILE;
+      delete process.env.FAKE_NO_DENOISE;
+    }
+  };
+  const flags = (argv) => argv.filter((a) => a.startsWith("--")).join(" ");
+  const baseFlags =
+    "--out --source --samplerate --channels --agc --status-file --pidfile " +
+    "--control-file --level-file --mic-gate --sys-gate";
+
+  const off = await run("off", "both", false);
+  ok(flags(off.argv) === baseFlags, `オフ: 引数は従来と同じ（実際: ${flags(off.argv)}）`);
+  ok(off.notices.length === 0, "オフ: 通知しない");
+
+  const on = await run("on", "both", true);
+  ok(
+    flags(on.argv) === `${baseFlags} --mic-denoise` && on.argv.at(-1) === "on",
+    `オン: --mic-denoise on だけが増える（実際の末尾: ${on.argv.slice(-2).join(" ")}）`
+  );
+  ok(on.notices.length === 0, "オン: 対応版なら通知しない");
+  ok((await run("mic", "mic", true)).argv.includes("--mic-denoise"), "マイク単独でも渡す");
+
+  const old = await run("old", "both", true, { unsupported: true });
+  ok(flags(old.argv) === baseFlags && old.stopped, "オン＋非対応の sysrec: 引数を渡さず録音は続く");
+  ok(
+    old.notices.length === 1 && /ノイズリダクション/.test(old.notices[0]) && /sysrec を取得/.test(old.notices[0]),
+    "オン＋非対応の sysrec: 更新方法を 1 回だけ通知する"
+  );
+  const oldOff = await run("old-off", "both", false, { unsupported: true });
+  ok(flags(oldOff.argv) === baseFlags && oldOff.notices.length === 0, "オフ＋非対応の sysrec: 何も変わらない");
+
+  for (const unsupported of [false, true]) {
+    const sys = await run(`sys-${unsupported}`, "system", true, { unsupported });
+    ok(
+      flags(sys.argv) === baseFlags && sys.notices.length === 0,
+      `システム音声だけ（${unsupported ? "非対応" : "対応"}の sysrec）: 引数も通知も出さない`
+    );
+  }
+}
+
+async function testMicDenoiseDoctor() {
+  if (process.platform === "win32") return; // sysrec の診断は Windows では行わない
+  console.log("\n[22b] 診断: ノイズリダクションがオンなのに非対応の sysrec なら WARN");
+  const { ctx } = makeCtx("denoise-doctor");
+  const check = async (on, { unsupported = false, pluginVersion = "0.6.1" } = {}) => {
+    Object.assign(ctx, { pluginVersion });
+    ctx.settings.micNoiseReductionMac = on;
+    if (unsupported) process.env.FAKE_NO_DENOISE = "1";
+    try {
+      return (await api.runDoctor(ctx)).find((c) => c.id === "binary-version");
+    } finally {
+      delete process.env.FAKE_NO_DENOISE;
+    }
+  };
+  const warn = await check(true, { unsupported: true });
+  ok(
+    warn.status === "warn" && /ノイズリダクション/.test(warn.detail) && !!warn.fix,
+    `オン＋非対応: WARN と取得ボタン（実際: ${warn.status}）`
+  );
+  ok((await check(false, { unsupported: true })).status === "ok", "オフ＋非対応: OK のまま");
+  const good = await check(true);
+  ok(good.status === "ok" && !good.fix, "オン＋対応: OK");
+  const both = await check(true, { unsupported: true, pluginVersion: "9.9.9" });
+  ok(
+    both.status === "warn" && /古いまま/.test(both.detail) && /ノイズリダクション/.test(both.detail),
+    "版数も古いときは両方を伝える"
+  );
+}
+
+async function testWebNoiseSuppression() {
+  console.log("\n[23] Windows: getUserMedia の noiseSuppression が設定に連動する");
+  const { ctx, recDir } = makeCtx("web-ns");
+  Object.assign(ctx.settings, { micNoiseGate: "off", sysNoiseGate: "off" });
+  await withWebAudioStubs(async (env) => {
+    const run = async (name, on, { micDevice, missing = false } = {}) => {
+      ctx.settings.micNoiseReductionWin = on;
+      ctx.settings.micNoiseReductionMac = !on; // macOS 側の値を見ていないことも確かめる
+      const requests = [];
+      env.debugLogs.length = 0;
+      env.trackSettings = { noiseSuppression: "applied" }; // 要求値ではなく実際の値を記録するか
+      env.onGetUserMedia = ({ audio }) => {
+        requests.push(audio);
+        if (missing && audio.deviceId) throw new Error("NotFoundError");
+      };
+      const r = await api.startWebRecording(ctx, { ...startOpts(recDir, "mic", name), micDevice }, () => {});
+      await r.recorder.stop();
+      return requests;
+    };
+    for (const on of [true, false]) {
+      const [audio, ...rest] = await run(`ns-${on}`, on);
+      ok(
+        audio.noiseSuppression === on && rest.length === 0,
+        `${on ? "オン" : "オフ"}: noiseSuppression=${on} を明示する（実際: ${audio.noiseSuppression}）`
+      );
+      ok(audio.echoCancellation === true && audio.autoGainControl === true, "ほかの音声処理は変えない");
+      const log = env.debugLogs.find(([m]) => m.includes("マイクの音声処理"))?.[1];
+      ok(
+        log?.noiseSuppression === "applied" && log.requestedNoiseSuppression === on,
+        "要求した値と実際に適用された値を debug ログに残す"
+      );
+      const retry = await run(`ns-retry-${on}`, on, { micDevice: "missing-device", missing: true });
+      ok(
+        retry.length === 2 && !!retry[0].deviceId && !retry[1].deviceId &&
+          retry.every((a) => a.noiseSuppression === on),
+        `指定デバイス失敗後の再試行でも noiseSuppression=${on}`
+      );
+    }
+  });
 }
 
 async function testKeepIntermediatesOnSameTitle() {
@@ -1115,6 +1380,8 @@ try {
   testWinBlockDetection();
   testLevelMode();
   testSavingSessions();
+  await testMicNoiseReductionSettings();
+  testMicNoiseReductionRow();
   testWebAgcCore();
   testWebNormalizerCore();
   testWebGateCore();
@@ -1135,6 +1402,9 @@ try {
   await testKeepIntermediatesOnSameTitle();
   await testWebTrackEndedWhileStarting();
   await testWebUnexpectedEnd();
+  await testMicDenoiseArgv();
+  await testMicDenoiseDoctor();
+  await testWebNoiseSuppression();
   await testSingleNormalizeWhenAgcOff();
   await testSingleNormalizeWhenAgcOn();
   await testNormalizeUnchangedKeepsOriginal();
@@ -1145,6 +1415,7 @@ try {
   fail++;
 } finally {
   try { fs.unlinkSync(bundlePath); } catch {}
+  try { fs.unlinkSync(uiBundlePath); } catch {}
 }
 
 console.log(`\n=== ${pass} passed, ${fail} failed ===`);
