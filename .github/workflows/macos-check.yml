@@ -1,0 +1,62 @@
+name: macOS 確認
+
+# sysrec（Swift）は macOS でしかビルドできない。Windows / Linux で開発していても、
+# push のたびにコンパイルとテストが通ることをここで確かめる。リリースはしない（release.yml が担う）。
+#
+# 実際の録音は確認できない（音声デバイスと録音の許可が必要）。Mac で test:audio と
+# test/manual-e2e/ を行うこと。
+on:
+  push:
+    branches:
+      - "**"
+    paths-ignore:
+      - "**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - run: npm ci
+
+      - name: Build plugin
+        run: npm run build
+
+      - name: Lint
+        run: npm run lint
+
+      # マイクのノイズ除去（RNNoise）。Apple Silicon 用の計算経路はここで実行される。
+      - name: Test mic denoise (C)
+        run: npm run test:dsp
+
+      - name: Build sysrec helper (Swift)
+        run: npm run build-sysrec
+
+      # プラグインはこの申告を見て --mic-denoise を渡す。欠けると黙って無効になる。
+      - name: Verify sysrec features
+        run: |
+          uname -m
+          swiftc --version
+          ./native/sysrec/sysrec --version | tee version.json
+          grep -q '"mic-denoise"' version.json
+
+      # sysrec の実バイナリがあるので、Linux でスキップされる DSP 契約テストも走る。
+      - name: E2E (fake binary)
+        run: npm run test:e2e
