@@ -180,16 +180,24 @@ final class WriterBox {
 
     /// サンプルバッファを追記する（必要なら初回にライタ生成）。書けたら true。
     /// gateRMS はノイズゲートの判定に使う RMS。nil なら渡された音そのものから測る。
+    /// 先頭の leadingSilence フレームは補完の無音とみなし、AGC・リミッター・ゲートに通さない。
     @discardableResult
-    func append(_ sb: CMSampleBuffer, gateRMS: Float? = nil) -> Bool {
+    func append(_ sb: CMSampleBuffer, gateRMS: Float? = nil, leadingSilence: Int = 0) -> Bool {
         guard CMSampleBufferGetNumSamples(sb) > 0 else { return true }
         if writer == nil { setup(with: sb) }
         guard let input, !failed else { return false }
-        let toWrite = processed(sb, gateRMS: gateRMS) ?? sb
+        let toWrite = processed(sb, gateRMS: gateRMS, leadingSilence: leadingSilence) ?? sb
         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
         guard input.isReadyForMoreMediaData, input.append(toWrite) else { return false }
         lastPTS = pts
         return true
+    }
+
+    /// 書かずに AGC・リミッター・ゲートだけを進める。書けないと分かっている音に使い、
+    /// 書き込みの失敗が続いている間も、ゲインを音に追従させておく。
+    func processOnly(_ sb: CMSampleBuffer, gateRMS: Float) {
+        guard input != nil, !failed else { return }
+        _ = processed(sb, gateRMS: gateRMS, leadingSilence: 0)
     }
 
     /// AGC+リミッターを適用した新しい CMSampleBuffer を返す。
@@ -198,7 +206,7 @@ final class WriterBox {
     /// CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer 直呼びはサイズ厳格化で
     /// -12737 を返すことがある）。取り出した blockBuffer は元バッファと同一メモリとは
     /// 限らないため、加工後は必ず新しい CMSampleBuffer に包み直して返す。
-    private func processed(_ sb: CMSampleBuffer, gateRMS: Float?) -> CMSampleBuffer? {
+    private func processed(_ sb: CMSampleBuffer, gateRMS: Float?, leadingSilence: Int) -> CMSampleBuffer? {
         guard let fmt = CMSampleBufferGetFormatDescription(sb),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)?.pointee,
               asbd.mFormatID == kAudioFormatLinearPCM,
@@ -223,13 +231,16 @@ final class WriterBox {
                         chans.append(p)
                     }
                 }
+                // 先頭の補完の無音は飛ばす（全部が無音なら active は 0 で、以下は何もしない）。
+                let active = max(0, frames - leadingSilence)
+                chans = chans.map { $0 + (frames - active) * stride }
                 // ノイズゲート判定用に AGC 前の生 RMS を測る（ゲートを使うときのみ）。
                 let rawRMS = self.noiseGate != nil
-                    ? (gateRMS ?? NoiseGate.rms(chans, frames: frames, stride: stride)) : 0
-                self.agc?.process(chans, frames: frames, stride: stride, sampleRate: sr)
-                self.limiter.process(chans, frames: frames, stride: stride, sampleRate: sr)
+                    ? (gateRMS ?? NoiseGate.rms(chans, frames: active, stride: stride)) : 0
+                self.agc?.process(chans, frames: active, stride: stride, sampleRate: sr)
+                self.limiter.process(chans, frames: active, stride: stride, sampleRate: sr)
                 // 無音（生入力が閾値未満）ならゲートで出力をほぼ 0 まで落とす。
-                self.noiseGate?.process(chans, frames: frames, stride: stride, sampleRate: sr, inputRMS: rawRMS)
+                self.noiseGate?.process(chans, frames: active, stride: stride, sampleRate: sr, inputRMS: rawRMS)
 
                 var timing = CMSampleTimingInfo(
                     duration: CMTime(value: 1, timescale: CMTimeScale(sr)),
@@ -889,10 +900,12 @@ final class MicCapturer {
 
 /// 取り込み経路の統計（stop 後の報告用）。
 struct LaneStats {
-    /// 書き込んだ総フレーム数（無音で補完したぶんを含む）。
+    /// 録音の総フレーム数（無音で補完したぶんと、最後まで書けなかったぶんを含む）。
     var frames: Int64 = 0
-    /// うち無音で埋めたフレーム数。
+    /// うち欠落したフレーム数（無音で埋めたぶんと、最後まで書けなかったぶん）。
     var padded: Int64 = 0
+    /// うち最後まで書けず、無音でも埋められなかったフレーム数（録音の末尾が欠ける）。
+    var unwritten: Int64 = 0
     /// 処理が詰まって捨てたバッファ数。
     var dropped: Int64 = 0
     /// 最初と最後のバッファの実時刻差（実測入力レートの算出用）。
@@ -925,7 +938,7 @@ struct LaneStats {
 /// 遅れの判定を書き込み数で行うと、抱えているだけの音を取りこぼしと誤認して無音を挟み、
 /// 以降がずれる。そのため判定は「受け入れた数」（accepted）で行い、補う無音も同じ経路へ通す。
 /// 裏返すと、ノイズ除去より後で失敗したぶんはこの判定では補われないので、別に数えて（unwritten）
-/// 同じ長さの無音で補う。
+/// 同じ長さの無音で補う。無音は次に出てきた音の前に付け、まとめて 1 回で書く（writeAfterRefill）。
 ///
 /// マイクのノイズゲートは、ノイズ除去が有効でも**除去する前の音量**で開閉する。除去後の音量で
 /// 判定すると、騒がしい場所の小声（雑音ごとなら閾値を超える）が閾値を割り、丸ごと無音になる。
@@ -1095,6 +1108,7 @@ final class CaptureLane {
         guard clean.frameLength > 0 else { return nil }
         emitted += Int64(clean.frameLength)
         guard let out = outNorm?.convertOrFail(clean) else {
+            inputLevels.removeAll { $0.end <= emitted }
             markUnwritten(outputFrames(Int64(clean.frameLength)))
             return nil
         }
@@ -1104,11 +1118,25 @@ final class CaptureLane {
         // ゲインがチャンク内で変わるときは大きいほうを使う（声を切らない側）。
         let gateRMS = inputLevels.reduce(0) { max($0, $1.rms) } * max(before, gain.current)
         inputLevels.removeAll { $0.end <= emitted }
-        // 前に書けなかったぶんを先に補う。補えないうちに書くと、この音が前へずれる。
-        if !refillUnwritten(gateRMS: gateRMS) || !appendBuffer(out, gateRMS: gateRMS) {
-            markUnwritten(Int64(out.frameLength))
-        }
+        if !writeAfterRefill(out, gateRMS: gateRMS) { markUnwritten(Int64(out.frameLength)) }
         return level
+    }
+
+    /// 前に書けなかったぶんの無音を out の前に付け、1 回の追記で書く。書けたら true。
+    /// 別々に書くと、1 回しか受け付けられない状態が続いたときに無音がその 1 回を使い、
+    /// 音が毎回書けなくなる。付ける無音は 1 秒までとし、超えるぶんは先に無音だけで書く。
+    /// それが書けないうちに out を書くと前へずれるので、out は処理だけ通して捨てる。
+    private func writeAfterRefill(_ out: AVAudioPCMBuffer, gateRMS: Float) -> Bool {
+        guard refillUnwritten(leaving: Int64(sampleRate)) else {
+            if let sb = makeAudioSampleBuffer(from: out, pts: .zero) { box?.processOnly(sb, gateRMS: gateRMS) }
+            return false
+        }
+        let lead = unwritten
+        guard let buf = lead > 0 ? prependSilence(out, frames: Int(lead)) : out,
+              appendBuffer(buf, gateRMS: gateRMS, leadingSilence: Int(lead)) else { return false }
+        unwritten = 0
+        refilled += lead
+        return true
     }
 
     /// laneRate 単位のフレーム数を設定レート単位へ直す。
@@ -1124,14 +1152,14 @@ final class CaptureLane {
         unwritten += count
     }
 
-    /// 書けなかったぶんを同じ長さの無音で補い、以降の音の位置を保つ。補いきれたら true。
-    /// ゲートの判定値は次に書く音のものを使う（ここで閉じると次の声の頭が切れるため）。
-    private func refillUnwritten(gateRMS: Float) -> Bool {
-        while unwritten > 0 {
+    /// 書けなかったぶんを無音だけで補い（1 回に 1 秒まで）、残りを limit フレーム以下にする。
+    /// 書けなければそこでやめて false。
+    private func refillUnwritten(leaving limit: Int64) -> Bool {
+        while unwritten > limit {
             let n = min(Int64(sampleRate), unwritten)
             guard let fmt = outNorm?.targetFormat,
                   let buf = silentBuffer(fmt, frames: AVAudioFrameCount(n)),
-                  appendBuffer(buf, gateRMS: gateRMS) else { return false }
+                  appendBuffer(buf, leadingSilence: Int(n)) else { return false }
             unwritten -= n
             refilled += n
         }
@@ -1254,13 +1282,25 @@ final class CaptureLane {
         return buf
     }
 
+    /// buf の前に frames ぶんの無音を付けた新しいバッファを返す（インターリーブの Float32 用）。
+    private func prependSilence(_ buf: AVAudioPCMBuffer, frames n: Int) -> AVAudioPCMBuffer? {
+        guard let out = silentBuffer(buf.format, frames: AVAudioFrameCount(n) + buf.frameLength),
+              let src = buf.floatChannelData?[0], let dst = out.floatChannelData?[0] else { return nil }
+        withExtendedLifetime(buf) {
+            _ = memcpy(dst + n * out.stride, src,
+                       Int(buf.frameLength) * buf.stride * MemoryLayout<Float>.size)
+        }
+        return out
+    }
+
     /// 書けたら true。書き込みに失敗したとき、ノイズ除去なしでは位置（frames）だけ進める。
     /// ノイズ除去ありでは進めず、呼び出し側が次の機会に無音で補う。
+    /// leadingSilence は buf の先頭に付いている補完の無音の長さ。
     @discardableResult
-    private func appendBuffer(_ buf: AVAudioPCMBuffer, gateRMS: Float? = nil) -> Bool {
+    private func appendBuffer(_ buf: AVAudioPCMBuffer, gateRMS: Float? = nil, leadingSilence: Int = 0) -> Bool {
         let pts = CMTime(value: frames, timescale: CMTimeScale(sampleRate))
         guard let sb = makeAudioSampleBuffer(from: buf, pts: pts) else { return false }
-        let written = box?.append(sb, gateRMS: gateRMS) ?? true
+        let written = box?.append(sb, gateRMS: gateRMS, leadingSilence: leadingSilence) ?? true
         if written || denoiser == nil { frames += Int64(buf.frameLength) }
         return written
     }
@@ -1275,14 +1315,14 @@ final class CaptureLane {
             } else {
                 markUnwritten(outputFrames(accepted - emitted))
             }
-            _ = refillUnwritten(gateRMS: 0)
+            _ = refillUnwritten(leaving: 0)
         }
         pendingLock.lock(); let dropped = droppedBuffers; pendingLock.unlock()
         let elapsed = lastHost > baseHost ? AVAudioTime.seconds(forHostTime: lastHost &- baseHost) : 0
         // 補完量は frames と同じ設定レート単位で返す（報告側が設定レートで秒に直すため）。
         // 最後まで書けなかったぶんも、欠落として両方に含める。
         let padded = denoiser == nil ? paddedFrames : outputFrames(paddedFrames) + refilled + unwritten
-        return LaneStats(frames: frames + unwritten, padded: padded, dropped: dropped,
+        return LaneStats(frames: frames + unwritten, padded: padded, unwritten: unwritten, dropped: dropped,
                          elapsed: elapsed, formatChanges: formatChanges,
                          inputRate: elapsed > 0 ? Double(totalInputFrames) / elapsed : 0,
                          labeledRate: srcRateOverride > 0 ? srcRateOverride : (rawFormat?.sampleRate ?? 0))
@@ -1462,6 +1502,7 @@ final class Capture {
     ///   - 録音中にフォーマットが変わった … デバイス切替への追従ぶん（再接続の数百 ms）。
     ///   - 実測レートが想定より一定割合低い … 取り込みレートの取り違え（無音が等間隔に入る）。
     ///   - それ以外 … CPU 負荷による散発的な取りこぼし。
+    /// 最後まで書けなかったぶんは取りこぼしではなく書き込みの失敗なので、分けて報告する。
     private func reportShortfall(_ name: String, _ s: LaneStats, enabled: Bool) {
         guard enabled else { return }
         // 1 フレームも取れていない＝その系統は丸ごと無音。無言で終わらせない。
@@ -1469,9 +1510,16 @@ final class Capture {
             logErr("⚠ \(name): 1 フレームも取得できませんでした（デバイスの接続状態・権限を確認してください）。")
             return
         }
-        let ratio = Double(s.padded) / Double(s.frames)
-        let secs = Double(s.padded) / Double(opt.sampleRate)
-        if s.padded == 0 && s.dropped == 0 { return }
+        if s.unwritten > 0 {
+            let lost = Double(s.unwritten)
+            logErr("⚠ \(name): 最後の \(String(format: "%.1f", lost / Double(opt.sampleRate)))秒"
+                + "（\(String(format: "%.1f", lost / Double(s.frames) * 100))%）をファイルへ書き込めませんでした"
+                + "（録音に入っていません。保存先の空き容量を確認してください）。")
+        }
+        let padded = s.padded - s.unwritten
+        let ratio = Double(padded) / Double(s.frames)
+        let secs = Double(padded) / Double(opt.sampleRate)
+        if padded == 0 && s.dropped == 0 { return }
         let msg = "\(name): 取りこぼし \(String(format: "%.1f", secs))秒（\(String(format: "%.1f", ratio * 100))%）を無音で補完"
             + (s.dropped > 0 ? "・処理落ちで破棄 \(s.dropped) バッファ" : "")
         guard ratio > 0.01 else { logErr(msg); return }
