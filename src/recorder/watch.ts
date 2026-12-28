@@ -1,6 +1,7 @@
 import type { RecorderContext } from "../context";
 import type { SessionMeta, TerminalEvent } from "../types";
 import { sessionPaths } from "../state/paths";
+import { restoreSessionMeta } from "../state/sessionStore";
 import { isAlive } from "./spawn";
 import { finalizeSession, statusHasStopped, stopErrorEvent } from "./stop";
 
@@ -17,6 +18,7 @@ export class SessionWatcher {
   private timer: number | null = null;
   private tick = 0;
   private finalizing = false;
+  private metaWriteFailed = false;
 
   constructor(
     private ctx: RecorderContext,
@@ -60,7 +62,12 @@ export class SessionWatcher {
     const sp = sessionPaths(this.ctx.paths, this.meta.id);
     const stopped = statusHasStopped(sp.status);
     const dead = !isAlive(this.meta.pid);
-    if ((stopped || dead) && !this.finalizing) {
+    if (!stopped && !dead) {
+      // JSON が無いまま Obsidian を再起動すると、動いている sysrec を見つけられず止められなくなる
+      this.metaWriteFailed = !restoreSessionMeta(this.ctx.paths, this.meta, this.metaWriteFailed);
+      return;
+    }
+    if (!this.finalizing) {
       this.finalizing = true;
       this.stop();
       try {

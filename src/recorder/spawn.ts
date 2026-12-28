@@ -1,4 +1,4 @@
-import { spawn } from "child_process";
+import { spawn, type ChildProcess } from "child_process";
 import * as fs from "fs";
 import { delay } from "../util/delay";
 import { execFileAsync } from "../util/exec";
@@ -63,10 +63,10 @@ export async function pollPidFile(
 }
 
 /**
- * detached でバイナリを起動し pid を返す。stderr はログファイルへ。
+ * detached でバイナリを起動する。stderr はログファイルへ。
  * unref でレンダラ終了後もプロセスが生存継続できるようにする（設計書 §6-7）。
  */
-export function spawnDetached(bin: string, argv: string[], logPath: string): number {
+export function spawnDetached(bin: string, argv: string[], logPath: string): ChildProcess {
   const logFd = fs.openSync(logPath, "a");
   try {
     const child = spawn(bin, argv, {
@@ -74,9 +74,8 @@ export function spawnDetached(bin: string, argv: string[], logPath: string): num
       stdio: ["ignore", "ignore", logFd],
     });
     child.unref();
-    const pid = child.pid;
-    if (!pid) throw new Error("spawn 失敗: pid を取得できません");
-    return pid;
+    if (!child.pid) throw new Error("spawn 失敗: pid を取得できません");
+    return child;
   } finally {
     // 子は fd の dup を保持するので親側は閉じてよい
     fs.closeSync(logFd);

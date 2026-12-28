@@ -3,6 +3,8 @@
 import { build } from "esbuild";
 import { pathToFileURL } from "url";
 import * as fs from "fs";
+import mutableFs from "fs";
+import { syncBuiltinESMExports } from "module";
 import * as os from "os";
 import * as path from "path";
 import { fileURLToPath } from "url";
@@ -15,7 +17,7 @@ fs.chmodSync(fakeBin, 0o755);
 
 // --- 状態機械 API を obsidian 非依存でバンドル ---
 const entry = `
-export { startRecording, StartError, resolveOutPath } from "./src/recorder/start";
+export { startRecording, StartError, START_WAIT, resolveOutPath } from "./src/recorder/start";
 export { stopRecording, finalizeSession, STOP_WAIT } from "./src/recorder/stop";
 export { remix } from "./src/recorder/mix";
 export { sweepOrphans } from "./src/recorder/sweep";
@@ -953,7 +955,7 @@ async function testStopWithoutSessionJson() {
       const text = exists(out) ? fs.readFileSync(out, "utf8") : "";
       ok(text.includes("fake-sys") && text.includes("fake-mic"), `${name}: 両方の音声が最終ファイルに入る`);
       if (name === "書き直し不可") fs.rmdirSync(json);
-      const left = leftSessionFiles(paths, sessionId).filter((f) => !f.includes(".tmp-"));
+      const left = leftSessionFiles(paths, sessionId);
       ok(left.length === 0, `${name}: セッションファイルが残らない（実際: ${left.join(",") || "なし"}）`);
     } finally {
       killQuietly(pid);
@@ -1081,6 +1083,262 @@ async function testFinalizeWithoutSessionJson() {
     ok(leftSessionFiles(paths, meta.id).length === 0, `${source}: 保存後にもう一度呼んでも JSON が残らない`);
     ok(exists(meta.out), `${source}: 保存済みの録音は残る`);
   }
+}
+
+// ====================================================================
+// [29][30] セッション JSON が無いまま sysrec を動かし続けない（Issue #18）。
+/**
+ * pattern に合うファイル（既定はセッション JSON）の書き込みだけを、途中まで書いて ENOSPC で失敗させる。
+ * onFail は失敗の直前に呼ぶ（その瞬間の周囲の状態を変えるため）。
+ */
+async function withWriteFailure(fn, { pattern = /\.json(\.tmp-\d+)?$/, onFail = () => {} } = {}) {
+  const original = mutableFs.writeFileSync;
+  mutableFs.writeFileSync = (p, data, ...rest) => {
+    if (!pattern.test(String(p))) return original(p, data, ...rest);
+    onFail();
+    original(p, String(data).slice(0, 5), ...rest);
+    throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+  };
+  syncBuiltinESMExports();
+  try {
+    return await fn();
+  } finally {
+    mutableFs.writeFileSync = original;
+    syncBuiltinESMExports();
+  }
+}
+
+async function testAbortedStartLeavesNoSysrec() {
+  console.log("\n[29] 開始に失敗したら、起動済みの sysrec を終了させて片付ける");
+  ok(
+    api.START_WAIT?.pidTries * api.START_WAIT?.everyMs === 3000 &&
+      api.START_WAIT?.exitTries * api.START_WAIT?.everyMs === 5000,
+    "本番の待ち時間は pidfile 3 秒・終了 5 秒"
+  );
+  const wait = { pidTries: 10, exitTries: 30, everyMs: 100 };
+  /** 開始を失敗させ、StartError・sysrec の pid・残ったファイルを返す。 */
+  const attempt = async (tag, source, { env = {}, jsonFails = false, onFail, prepare = () => {}, waits = wait }) => {
+    const { ctx, root, recDir, paths } = makeCtx(tag);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true });
+    prepare({ recDir, paths });
+    const pidCopy = path.join(root, "pid");
+    Object.assign(process.env, { FAKE_PID_COPY: pidCopy, ...env });
+    const start = () => api.startRecording(ctx, startOpts(recDir, source, "rec"), waits).then(() => null, (e) => e);
+    const err = await (jsonFails ? withWriteFailure(start, { onFail: () => onFail?.(recDir) }) : start()).finally(() => {
+      for (const k of ["FAKE_PID_COPY", ...Object.keys(env)]) delete process.env[k];
+    });
+    const pid = Number(fs.readFileSync(pidCopy, "utf8"));
+    return {
+      err, pid, recDir, paths,
+      alive: api.isAlive(pid),
+      state: fs.readdirSync(paths.sessionsDir).filter((f) => !f.endsWith(".log")),
+      recordings: fs.readdirSync(recDir).sort(),
+    };
+  };
+
+  const cases = {
+    "JSON を書けない": ["both", { jsonFails: true }, /状態ディレクトリ.*ENOSPC/],
+    "pidfile を書けない": ["system", { env: { FAKE_NO_PIDFILE: "keep" } }, /起動を確認できません/],
+  };
+  for (const [name, [source, options, reason]] of Object.entries(cases)) {
+    const r = await attempt("abort", source, options);
+    killQuietly(r.pid);
+    ok(r.err?.name === "StartError" && reason.test(r.err.message), `${name}: 原因の分かる StartError（実際: ${r.err?.message}）`);
+    ok(!/録音が続いている/.test(r.err?.message), `${name}: 終了を確認できたので録音継続の警告は出さない`);
+    ok(!r.alive, `${name}: sysrec が終了している`);
+    ok(r.state.length === 0, `${name}: 状態ファイルと tmp が残らない（実際: ${r.state.join(",") || "なし"}）`);
+    ok(r.recordings.length === 0, `${name}: 録音ファイルが残らない（実際: ${r.recordings.join(",") || "なし"}）`);
+  }
+
+  // SIGTERM を送っても終わらない: 書き込み中なので触らない
+  const gate = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rmr-e2e-gate-")), "gate");
+  const stuck = await attempt("abort-stuck", "both", {
+    jsonFails: true, env: { FAKE_STOP_GATE: gate }, waits: { ...wait, exitTries: 10 },
+  });
+  try {
+    ok(stuck.err?.name === "StartError" && /録音が続いている可能性/.test(stuck.err.message), "終了しない: 録音が続いている可能性を伝える");
+    ok(stuck.alive, "終了しない: 強制終了しない");
+    const exts = stuck.state.map((f) => path.extname(f)).sort().join(",");
+    ok(exts === ".control,.level,.pid,.status", `終了しない: 状態ファイルを残す（実際: ${exts}）`);
+    ok(stuck.recordings.join(",") === "rec.mic.m4a,rec.sys.m4a", `終了しない: 録音ファイルを残す（実際: ${stuck.recordings.join(",")}）`);
+  } finally {
+    fs.writeFileSync(gate, "");
+    if (!(await waitUntilDead(stuck.pid))) killQuietly(stuck.pid);
+  }
+
+  // 既存の録音・同じ名前を使っている別の録音は消さない
+  const existing = await attempt("abort-existing", "both", {
+    jsonFails: true,
+    prepare: ({ recDir }) => {
+      for (const f of ["rec.m4a", "rec-2.sys.m4a", "other.m4a"]) fs.writeFileSync(path.join(recDir, f), f);
+    },
+  });
+  killQuietly(existing.pid);
+  ok(
+    existing.err && existing.recordings.join(",") === "other.m4a,rec-2.sys.m4a,rec.m4a" &&
+      existing.recordings.every((f) => fs.readFileSync(path.join(existing.recDir, f), "utf8") === f),
+    `既存のファイルは消えない（実際: ${existing.recordings.join(",")}）`
+  );
+  const shared = await attempt("abort-shared", "system", {
+    jsonFails: true,
+    prepare: ({ recDir, paths }) => api.writeSessionMeta(paths, {
+      id: "rec_other", pid: process.pid, platform: "darwin", source: "system", agc: "on",
+      out: path.join(recDir, "rec.m4a"), bin: fakeBin, startedAt: Date.now(),
+    }),
+  });
+  killQuietly(shared.pid);
+  ok(shared.err && shared.recordings.join(",") === "rec.m4a", "別のセッションが同じ出力先なら録音ファイルを消さない");
+  ok(shared.state.join(",") === "rec_other.json", "別のセッションの JSON は残る");
+  const appeared = await attempt("abort-appeared", "both", {
+    jsonFails: true, onFail: (recDir) => fs.writeFileSync(path.join(recDir, "rec.m4a"), "someone else"),
+  });
+  killQuietly(appeared.pid);
+  ok(
+    appeared.err && appeared.recordings.join(",") === "rec.m4a",
+    `両方の録音では、開始中に現れた同名の最終ファイルを消さない（実際: ${appeared.recordings.join(",") || "なし"}）`
+  );
+
+  // ps が使えなくても、自分で起動した子なので止められる（PATH は起動後に壊す）
+  const originalPath = process.env.PATH;
+  const noPs = await muteErrors(() => attempt("abort-no-ps", "both", {
+    jsonFails: true, onFail: () => { process.env.PATH = "/no-such-dir"; },
+  })).finally(() => (process.env.PATH = originalPath));
+  killQuietly(noPs.pid);
+  ok(
+    !noPs.alive && noPs.state.length === 0 && !/録音が続いている/.test(noPs.err?.message),
+    "ps が使えなくても sysrec を終了させて片付ける"
+  );
+
+  // 起動前の書き込み失敗: sysrec は動いていないので、状態ファイルだけ片付ける
+  const { ctx, recDir, paths } = makeCtx("abort-prespawn");
+  const early = await withWriteFailure(
+    () => api.startRecording(ctx, startOpts(recDir, "both", "rec"), wait).then(() => null, (e) => e),
+    { pattern: /\.control$/ }
+  );
+  ok(
+    early?.name === "StartError" && /状態ディレクトリ.*ENOSPC.*空き容量/.test(early.message),
+    `起動前の書き込み失敗: 原因の分かる StartError（実際: ${early?.message}）`
+  );
+  const earlyLeft = fs.readdirSync(paths.sessionsDir);
+  ok(earlyLeft.length === 0, `起動前の書き込み失敗: 状態ファイルが残らない（実際: ${earlyLeft.join(",") || "なし"}）`);
+}
+
+async function testWatcherRestoresSessionJson() {
+  console.log("\n[30] SessionWatcher: 録音中に JSON が消えたら書き直し、後始末済みなら残さない");
+  const { ctx, recDir, paths } = makeCtx("watch-json");
+  const breakers = {
+    "消失": (json) => fs.unlinkSync(json),
+    "破損": (json) => fs.writeFileSync(json, '{"id":"rec_'),
+  };
+  // 実際の周期で動かす（2 件を並行させて待ち時間を 1 回分にする）
+  await Promise.all(Object.entries(breakers).map(async ([name, breakJson]) => {
+    const { sessionId, out, pid, meta } = await api.startRecording(ctx, startOpts(recDir, "both", name));
+    const { json } = api.sessionPaths(paths, sessionId);
+    const w = new api.SessionWatcher(ctx, meta, () => {}, () => {});
+    try {
+      breakJson(json);
+      w.start();
+      for (let i = 0; i < 40 && !api.readSessionMeta(json); i++) await new Promise((r) => setTimeout(r, 100));
+      ok(JSON.stringify(api.readSessionMeta(json)) === JSON.stringify(meta), `${name}: 数秒以内に元の内容で書き直す`);
+      ok(
+        api.restoreInProgressSessions(ctx).active.some((s) => s.id === sessionId),
+        `${name}: 再起動すると録音中として復元される`
+      );
+      w.stop();
+      const ev = await api.stopRecording(ctx, sessionId);
+      ok(ev.event === "stopped" && exists(out), `${name}: 停止すると保存される（実際: ${ev.event}）`);
+      ok(leftSessionFiles(paths, sessionId).length === 0, `${name}: 停止後にセッションファイルが残らない`);
+    } finally {
+      w.stop();
+      killQuietly(pid);
+    }
+  }));
+
+  /** 3 秒ごとの確認を、待たずに 1 回実行する。 */
+  const check = (w) => { w.tick = 2; return w.onInterval(); };
+  const newMeta = (name, source, pid) => ({
+    id: api.newSessionId(), pid, platform: "darwin", source, agc: "on",
+    out: path.join(recDir, `${name}.m4a`), bin: fakeBin, startedAt: Date.now(),
+  });
+
+  // 別の vault が保存・後始末した直後: status も JSON も無いが、sysrec はまだ終了しきっていない
+  for (const source of ["both", "system"]) {
+    const proc = spawn("sleep", ["60"], { stdio: "ignore" });
+    const meta = newMeta(`other-vault-${source}`, source, proc.pid);
+    fs.writeFileSync(meta.out, "saved by other vault");
+    let terminal = null;
+    const w = new api.SessionWatcher(ctx, meta, () => {}, (ev) => (terminal = ev));
+    try {
+      await check(w);
+      ok(exists(api.sessionPaths(paths, meta.id).json), `別 vault（${source}）: 前提 - 生存中なので書き直される`);
+      proc.kill("SIGKILL");
+      await waitUntilDead(proc.pid);
+      await check(w);
+      ok(terminal !== null, `別 vault（${source}）: 次の確認で終了を検知する`);
+      ok(leftSessionFiles(paths, meta.id).length === 0, `別 vault（${source}）: 最終的に JSON が残らない`);
+      ok(exists(meta.out), `別 vault（${source}）: 保存済みの録音は残る`);
+    } finally {
+      proc.kill("SIGKILL");
+    }
+  }
+
+  // sysrec が stopped を残さず終了し、pid が無関係のプロセスに再利用された状態で停止する
+  for (const [name, rewritten] of [["書き直した JSON", true], ["元からある JSON", false]]) {
+    const proc = spawn("sleep", ["60"], { stdio: "ignore" });
+    let exited = false;
+    proc.on("exit", () => (exited = true));
+    const meta = newMeta(`reused-${rewritten}`, "system", proc.pid);
+    fs.writeFileSync(meta.out, "recorded");
+    try {
+      if (rewritten) await check(new api.SessionWatcher(ctx, meta, () => {}, () => {}));
+      else api.writeSessionMeta(paths, meta);
+      ok(api.readSessionMeta(api.sessionPaths(paths, meta.id).json)?.pid === proc.pid, `${name}: 前提 - 再利用された pid が入っている`);
+      const ev = await api.stopRecording(ctx, meta.id, meta, { tries: 5, everyMs: 100 });
+      await new Promise((r) => setTimeout(r, 200));
+      ok(!exited && api.isAlive(proc.pid), `${name}: 停止しても無関係のプロセスは生き残る`);
+      ok(
+        ev.event === "stopped" && leftSessionFiles(paths, meta.id).length === 0,
+        `${name}: 録音は保存され、セッションファイルは残らない（実際: ${ev.event}）`
+      );
+    } finally {
+      proc.kill("SIGKILL");
+    }
+  }
+
+  // JSON が読めるなら、ps を実行できなくても従来どおり止める
+  const n = await api.startRecording(ctx, startOpts(recDir, "system", "no-ps"));
+  const originalPath = process.env.PATH;
+  try {
+    const ev = await muteErrors(() => {
+      process.env.PATH = "/no-such-dir";
+      const stopping = api.stopRecording(ctx, n.sessionId, n.meta);
+      process.env.PATH = originalPath; // ps は起動済み。以降の処理（caffeinate など）には影響させない
+      return stopping;
+    });
+    ok(ev.event === "stopped" && (await waitUntilDead(n.pid)), `JSON あり＋ps 失敗: 従来どおり停止できる（実際: ${ev.event}）`);
+  } finally {
+    process.env.PATH = originalPath;
+    killQuietly(n.pid);
+  }
+
+  // 書けない状態が続く間は、エラーを 1 回だけ出して試し続ける
+  const meta = newMeta("blocked", "system", process.pid);
+  const { json } = api.sessionPaths(paths, meta.id);
+  const w = new api.SessionWatcher(ctx, meta, () => {}, () => {});
+  fs.mkdirSync(json);
+  let errors = 0;
+  const originalError = console.error;
+  console.error = () => errors++;
+  try {
+    for (let i = 0; i < 3; i++) await check(w);
+  } finally {
+    console.error = originalError;
+  }
+  ok(errors === 1, `書けない間のエラーは 1 回だけ（実際: ${errors}）`);
+  ok(leftSessionFiles(paths, meta.id).join(",") === path.basename(json), "書けない間も tmp を残さない");
+  fs.rmdirSync(json);
+  await check(w);
+  ok(api.readSessionMeta(json)?.id === meta.id, "書けるようになれば書き直す");
 }
 
 async function testStopSessionPassesMeta() {
@@ -1717,6 +1975,8 @@ try {
   await testStopTimeoutKeepsRecording();
   await testStopWithoutSessionJson();
   await testFinalizeWithoutSessionJson();
+  await testAbortedStartLeavesNoSysrec();
+  await testWatcherRestoresSessionJson();
   await testStopSessionPassesMeta();
   await testWebStopWithoutSessionJson();
   await testDarwinBackendPassesMeta();

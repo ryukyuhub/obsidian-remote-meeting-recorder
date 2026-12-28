@@ -4,12 +4,13 @@
 #   録音: --out <p> --source <both|system|mic> --pidfile <p> --status-file <p> [他は無視]
 #   ミックス: mix --in <sys> --in <mic> --out <final> [--agc ...] [--channels 1|2]
 #   正規化: normalize --in <file> --out <file>（exit 3 = 変更不要でスキップ）
-# 環境変数: FAKE_NO_PIDFILE=1（pidfile を書かない=起動失敗）/ FAKE_MIX_FAIL=1（mix を失敗）
+# 環境変数: FAKE_NO_PIDFILE=1（pidfile を書かない=起動失敗。keep なら書かずに動き続ける）/ FAKE_MIX_FAIL=1（mix を失敗）
 #           FAKE_NORMALIZE_FAIL=1（normalize を失敗）
 #           FAKE_NORMALIZE_UNCHANGED=1（変更不要=exit 3 を再現）
 #           FAKE_STOP_GATE=<path>（停止要求後、このファイルが出来るまで終了処理を終えない）
 #           FAKE_OLD_BINARY=1（--version を知らない旧バイナリを再現）
 #           FAKE_NO_DENOISE=1（features を申告しない、ノイズリダクション非対応の版を再現）
+#           FAKE_PID_COPY=<path>（自分の pid を書く。開始に失敗したプロセスをテストが追うため）
 #           FAKE_ARGV_FILE=<path>（録音モードで受け取った引数を 1 行 1 個で書き出す）
 
 # ---- 版数申告 ----
@@ -122,8 +123,10 @@ finalize() {
 
 trap finalize TERM INT
 
+[ -n "$FAKE_PID_COPY" ] && printf '%s' "$$" >"$FAKE_PID_COPY"
+
 # pidfile（起動ハンドシェイク）
-if [ "$FAKE_NO_PIDFILE" != "1" ] && [ -n "$PIDFILE" ]; then
+if [ -z "$FAKE_NO_PIDFILE" ] && [ -n "$PIDFILE" ]; then
   printf '%s' "$$" >"$PIDFILE"
 fi
 

@@ -1,11 +1,13 @@
+import type { ChildProcess } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import type { RecorderContext } from "../context";
-import type { SessionMeta, StartOptions } from "../types";
+import type { RecorderSource, SessionMeta, StartOptions } from "../types";
 import { sessionPaths, type SessionFilePaths } from "../state/paths";
-import { newSessionId, writeSessionMeta } from "../state/sessionStore";
+import { listSessions, newSessionId, writeSessionMeta } from "../state/sessionStore";
 import { sweepOrphans } from "./sweep";
 import { isAlive, pollPidFile, spawnCaffeinate, spawnDetached } from "./spawn";
+import { delay } from "../util/delay";
 import { defaultFilename } from "../util/time";
 import { ensureDir, exists, intermediatePaths, safeUnlink, tailFile } from "../util/fsx";
 import {
@@ -37,15 +39,21 @@ export class StartError extends Error {
   }
 }
 
+/** pidfile を待つ上限（既定 3s）と、開始に失敗したとき sysrec の終了を待つ上限（既定 5s）。 */
+export const START_WAIT = { pidTries: 30, exitTries: 50, everyMs: 100 };
+
 /**
  * 録音開始（設計書 §5.2）。順序厳守:
  * sweep → ensureDir → 保存先/ファイル名解決（.m4a 強制・衝突連番）→ status 空 truncate
  * → argv → spawnDetached → pollPidFile → isAlive → 生存 OK のときだけ JSON → caffeinate。
  * 失敗時は pid/status を rm し JSON は書かず、log tail を添えて throw。
+ * 起動した後の失敗では sysrec を終了させてから片付ける（Issue #18）。
+ * wait はテストで待ち時間を縮めるためのもの（本番は既定値のまま使う）。
  */
 export async function startRecording(
   ctx: RecorderContext,
-  o: StartOptions
+  o: StartOptions,
+  wait: typeof START_WAIT = START_WAIT
 ): Promise<StartResult> {
   const bin = ctx.resolveBinPath();
   if (!bin) {
@@ -77,35 +85,42 @@ export async function startRecording(
   // 3. セッション ID/パス、status を空初期化（sysrec が append する）
   const id = newSessionId();
   const sp = sessionPaths(ctx.paths, id);
-  ensureDir(ctx.paths.sessionsDir);
-  fs.writeFileSync(sp.status, "");
-  // 手動ミキサー: control（プラグイン→sysrec ゲイン）/ level（sysrec→プラグイン RMS）を初期化。
-  // sysrec は両ファイルを polling/出力する（メーターは Auto/Manual 両モードで動く）。
-  fs.writeFileSync(
-    sp.control,
-    JSON.stringify({ systemGainDb: o.systemGainDb ?? 0, micGainDb: o.micGainDb ?? 0 })
-  );
-  fs.writeFileSync(sp.level, JSON.stringify({ system: 0, mic: 0 }));
+  try {
+    ensureDir(ctx.paths.sessionsDir);
+    fs.writeFileSync(sp.status, "");
+    // 手動ミキサー: control（プラグイン→sysrec ゲイン）/ level（sysrec→プラグイン RMS）を初期化。
+    // sysrec は両ファイルを polling/出力する（メーターは Auto/Manual 両モードで動く）。
+    fs.writeFileSync(
+      sp.control,
+      JSON.stringify({ systemGainDb: o.systemGainDb ?? 0, micGainDb: o.micGainDb ?? 0 })
+    );
+    fs.writeFileSync(sp.level, JSON.stringify({ system: 0, mic: 0 }));
+  } catch (e) {
+    cleanupFailed(sp);
+    throw new StartError(stateWriteFailedMessage(ctx, e));
+  }
 
   // 4. argv
   const argv = buildArgv(ctx, o, out, sp, micDenoise);
 
   // 5. 起動 → pidfile 待ち → 生存確認
-  let spawnedPid: number;
+  let child: ChildProcess;
   try {
-    spawnedPid = spawnDetached(bin, argv, sp.log);
+    child = spawnDetached(bin, argv, sp.log);
   } catch (e) {
     cleanupFailed(sp);
     throw new StartError(`起動に失敗しました: ${(e as Error).message}`, tailFile(sp.log, 20));
   }
-  void spawnedPid; // pidfile 由来の pid を正とする
 
-  const polled = await pollPidFile(sp.pid, 30, 100);
+  // 起動後の pid は pidfile 由来を正とする。pidfile を書けなくても sysrec は録音を続けるので、
+  // 起動を確認できないときも止める。
+  const polled = await pollPidFile(sp.pid, wait.pidTries, wait.everyMs);
   if (polled == null || !isAlive(polled)) {
-    cleanupFailed(sp);
-    throw new StartError(
+    throw await abortStart(
+      ctx,
+      { id, child, source: o.source, out },
       "録音プロセスの起動を確認できませんでした（マイク権限やデバイスを確認してください）。",
-      tailFile(sp.log, 20)
+      wait
     );
   }
 
@@ -122,7 +137,16 @@ export async function startRecording(
     startedAt: Date.now(),
     label: o.label,
   };
-  writeSessionMeta(ctx.paths, meta);
+  try {
+    writeSessionMeta(ctx.paths, meta);
+  } catch (e) {
+    throw await abortStart(
+      ctx,
+      { id, child, source: o.source, out },
+      stateWriteFailedMessage(ctx, e),
+      wait
+    );
+  }
 
   // 7. スリープ抑止の保険（pid 終了で自動終了）
   spawnCaffeinate(polled);
@@ -193,6 +217,54 @@ function buildArgv(
   if (o.micDevice) argv.push("--mic-device", o.micDevice);
   if (micDenoise) argv.push("--mic-denoise", "on");
   return argv;
+}
+
+function stateWriteFailedMessage(ctx: RecorderContext, e: unknown): string {
+  return (
+    `録音の管理情報を状態ディレクトリ（${ctx.paths.stateDir}）に書き込めませんでした` +
+    `（${(e as Error).message}）。空き容量と書き込み権限を確認してください。`
+  );
+}
+
+/**
+ * sysrec を起動した後に開始を諦めるときの後始末。投げるべき StartError を返す。
+ * 終了を確認できなければ、後から特定できるよう何も消さない。
+ */
+async function abortStart(
+  ctx: RecorderContext,
+  started: { id: string; child: ChildProcess; source: RecorderSource; out: string },
+  reason: string,
+  wait: typeof START_WAIT
+): Promise<StartError> {
+  const { id, child, source, out } = started;
+  const sp = sessionPaths(ctx.paths, id);
+  if (!(await terminateSysrec(child, wait))) {
+    return new StartError(
+      `${reason}\nsysrec が終了せず、録音が続いている可能性があります。`,
+      tailFile(sp.log, 20)
+    );
+  }
+  cleanupFailed(sp);
+  // sysrec が出力を作るのは音声が届いてからなので、その前に始まった別の録音（別の vault など）が
+  // 同じ名前を選んでいることがある。その録音は消さない。
+  if (!listSessions(ctx.paths).some((s) => s.out === out)) {
+    // この sysrec が書くファイルだけを消す（both は out を書かないので、あれば他人のもの）
+    const { sys, mic } = intermediatePaths(out);
+    for (const f of source === "both" ? [sys, mic] : [out]) safeUnlink(f);
+  }
+  return new StartError(reason, tailFile(sp.log, 20));
+}
+
+/**
+ * 起動した sysrec に SIGTERM を送り、終了を確認できたら true。
+ * pid ではなく ChildProcess を使うので、終了済みの子の pid が再利用されていても巻き添えにしない。
+ * SIGKILL は送らない（録音中に変えた既定マイクを、sysrec が停止処理で元に戻すため）。
+ */
+async function terminateSysrec(child: ChildProcess, wait: typeof START_WAIT): Promise<boolean> {
+  const hasExited = () => child.exitCode !== null || child.signalCode !== null;
+  child.kill("SIGTERM");
+  for (let i = 0; i < wait.exitTries && !hasExited(); i++) await delay(wait.everyMs);
+  return hasExited();
 }
 
 /** 起動失敗時: pid/status/control/level を rm（JSON は書いていない・log は tail 用に残す）。 */
