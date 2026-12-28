@@ -15,6 +15,19 @@ export function writeSessionMeta(paths: StatePaths, meta: SessionMeta): void {
   atomicWriteFile(sessionPaths(paths, meta.id).json, JSON.stringify(meta, null, 2));
 }
 
+/**
+ * JSON が読めなくなっていたら手元の meta から書き直す（復旧と再起動時の復元が JSON を読むため）。
+ * 書けなくても録音の停止・保存は続けられるよう、例外は投げない。
+ */
+export function restoreSessionMeta(paths: StatePaths, meta: SessionMeta): void {
+  if (readSessionMeta(sessionPaths(paths, meta.id).json)) return;
+  try {
+    writeSessionMeta(paths, meta);
+  } catch (e) {
+    console.error("[remote-meeting-recorder] セッション情報を書き直せません", e);
+  }
+}
+
 /** セッションメタを読む。壊れた JSON は null（= corrupt 扱い → sweep 対象）。 */
 export function readSessionMeta(jsonPath: string): SessionMeta | null {
   try {

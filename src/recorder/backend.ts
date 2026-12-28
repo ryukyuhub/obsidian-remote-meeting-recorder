@@ -57,8 +57,11 @@ export interface AttachOptions {
 export interface RecorderBackend {
   /** 録音開始（起動検証込み）。失敗は throw（StartError を含む）。 */
   start(opts: StartOptions): Promise<StartResult>;
-  /** セッション停止 → 終端イベント（冪等）。 */
-  stop(id: string): Promise<TerminalEvent>;
+  /**
+   * セッション停止 → 終端イベント（冪等）。
+   * fallbackMeta はセッション JSON が読めないときに代わりに使う meta。
+   */
+  stop(id: string, fallbackMeta?: SessionMeta): Promise<TerminalEvent>;
   /** アクティブ化に伴う付帯機能の起動（表示メーター・無音ウォッチ）。 */
   attachSession(meta: SessionMeta, opts: AttachOptions): void;
   /** attachSession の対。アクティブ解除時・unload 時に呼ぶ。 */
@@ -102,8 +105,8 @@ class DarwinBackend implements RecorderBackend {
     return r;
   }
 
-  stop(id: string): Promise<TerminalEvent> {
-    return stopRecording(this.deps.getCtx(), id);
+  stop(id: string, fallbackMeta?: SessionMeta): Promise<TerminalEvent> {
+    return stopRecording(this.deps.getCtx(), id, fallbackMeta);
   }
 
   attachSession(meta: SessionMeta, opts: AttachOptions): void {
@@ -238,6 +241,8 @@ function webSilenceMessage(sources: SilentSource[], routing: OutputRouting | nul
 // ====================================================================
 class Win32Backend implements RecorderBackend {
   private webRecorders = new Map<string, WebRecorder>();
+  /** 開始時の meta。予期しない終了でもセッション JSON に頼らず保存先を特定するため。 */
+  private webMetas = new Map<string, SessionMeta>();
 
   constructor(private readonly deps: BackendDeps) {}
 
@@ -249,13 +254,15 @@ class Win32Backend implements RecorderBackend {
       (sources, routing) => this.deps.notify(webSilenceMessage(sources, routing))
     );
     this.webRecorders.set(r.sessionId, r.recorder);
+    this.webMetas.set(r.sessionId, r.meta);
     return r;
   }
 
-  stop(id: string): Promise<TerminalEvent> {
+  stop(id: string, fallbackMeta = this.webMetas.get(id)): Promise<TerminalEvent> {
     const rec = this.webRecorders.get(id);
     this.webRecorders.delete(id);
-    return stopWebRecording(this.deps.getCtx(), id, rec);
+    this.webMetas.delete(id);
+    return stopWebRecording(this.deps.getCtx(), id, rec, fallbackMeta);
   }
 
   /**
@@ -325,5 +332,6 @@ class Win32Backend implements RecorderBackend {
       }
     }
     this.webRecorders.clear();
+    this.webMetas.clear();
   }
 }

@@ -1,5 +1,5 @@
 import type { RecorderContext } from "../context";
-import type { TerminalEvent } from "../types";
+import type { SessionMeta, TerminalEvent } from "../types";
 import { readSessionMeta, finalizeCleanup } from "../state/sessionStore";
 import { sessionPaths } from "../state/paths";
 import { statBytes } from "../util/fsx";
@@ -10,13 +10,15 @@ import type { WebRecorder } from "./webCapture";
  * Windows(win32) セッションの停止・finalize（darwin の stop.ts に対応する Web 版）。
  * WebRecorder を止めてファイルサイズで成否を判定する。音声ファイル(out)は逐次追記済みなので
  * 停止時に例外が出ても残っていれば救う。json/pid/status のみ後始末する（out は残す）。冪等前提。
+ * JSON が読めないときは fallbackMeta で保存先を特定する（音声があるのに「録音データなし」としない）。
  */
 export async function stopWebRecording(
   ctx: RecorderContext,
   id: string,
-  rec: WebRecorder | undefined
+  rec: WebRecorder | undefined,
+  fallbackMeta?: SessionMeta
 ): Promise<TerminalEvent> {
-  const meta = readSessionMeta(sessionPaths(ctx.paths, id).json);
+  const meta = readSessionMeta(sessionPaths(ctx.paths, id).json) ?? fallbackMeta;
   if (rec) {
     try {
       await rec.stop();
