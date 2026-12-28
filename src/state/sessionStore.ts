@@ -18,13 +18,16 @@ export function writeSessionMeta(paths: StatePaths, meta: SessionMeta): void {
 /**
  * JSON が読めなくなっていたら手元の meta から書き直す（復旧と再起動時の復元が JSON を読むため）。
  * 書けなくても録音の停止・保存は続けられるよう、例外は投げない。
+ * 戻り値は JSON が読める状態になったか。quiet は繰り返し呼ぶ側が同じエラーを出し続けないためのもの。
  */
-export function restoreSessionMeta(paths: StatePaths, meta: SessionMeta): void {
-  if (readSessionMeta(sessionPaths(paths, meta.id).json)) return;
+export function restoreSessionMeta(paths: StatePaths, meta: SessionMeta, quiet = false): boolean {
+  if (readSessionMeta(sessionPaths(paths, meta.id).json)) return true;
   try {
     writeSessionMeta(paths, meta);
+    return true;
   } catch (e) {
-    console.error("[remote-meeting-recorder] セッション情報を書き直せません", e);
+    if (!quiet) console.error("[remote-meeting-recorder] セッション情報を書き直せません", e);
+    return false;
   }
 }
 

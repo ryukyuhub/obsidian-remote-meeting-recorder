@@ -59,11 +59,13 @@ export async function stopRecording(
     return { event: "stop-error", sessionId: id, message: "セッションが見つかりません" };
   }
 
+  // sysrec が既に終了し、pid が別プロセスに再利用されていることがある。JSON が読めても watcher が
+  // 書き直したものかもしれないので、シグナルを送る前に必ず確かめる。
+  const state = await checkSessionProcess(meta.pid, id);
+  // JSON が無ければ finalize がこの meta で書き直す。別プロセスの pid を残すと再起動後に録音中と
+  // みなされるので、無効値にして渡す。
+  if (state === "gone") return finalizeSession(ctx, { ...meta, pid: 0 });
   if (!saved) {
-    const state = await checkSessionProcess(meta.pid, id);
-    // pid は別プロセスのものかもしれない。JSON に残すと再起動後に録音中とみなされ、次の停止で
-    // 無関係のプロセスを止めてしまうので、無効値にして渡す（JSON は finalize が書き直す）
-    if (state === "gone") return finalizeSession(ctx, { ...meta, pid: 0 });
     restoreSessionMeta(ctx.paths, meta);
     if (state === "unknown") {
       return stopErrorEvent(

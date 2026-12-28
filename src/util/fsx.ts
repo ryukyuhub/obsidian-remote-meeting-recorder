@@ -54,12 +54,18 @@ export function intermediatePaths(out: string): { sys: string; mic: string } {
 /**
  * アトミック書き込み: tmp に書いて rename する。
  * 半端な JSON をディスクに残さないため、セッションメタ書き込みで必須（設計書 §5.2）。
+ * 失敗したら書きかけの tmp を消してから例外を投げ直す。
  */
 export function atomicWriteFile(dest: string, data: string): void {
   ensureDir(path.dirname(dest));
   const tmp = `${dest}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, data, "utf8");
-  fs.renameSync(tmp, dest);
+  try {
+    fs.writeFileSync(tmp, data, "utf8");
+    fs.renameSync(tmp, dest);
+  } catch (e) {
+    safeUnlink(tmp);
+    throw e;
+  }
 }
 
 /**
