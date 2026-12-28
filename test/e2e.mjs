@@ -6,6 +6,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { fileURLToPath } from "url";
+import { spawn } from "child_process";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -887,8 +888,9 @@ async function testStopTimeoutKeepsRecording() {
   const inter = api.intermediatePaths(out);
   const sp = api.sessionPaths(paths, sessionId);
   try {
-    const ev = await api.stopRecording(ctx, sessionId, { tries: 15, everyMs: 100 });
+    const ev = await api.stopRecording(ctx, sessionId, undefined, { tries: 15, everyMs: 100 });
     ok(ev.event === "stop-error", `event=stop-error（実際: ${ev.event}）`);
+    ok(/録音が続いている可能性/.test(ev.message), `録音が続いている可能性を伝える（実際: ${ev.message}）`);
     ok(api.isAlive(pid), "sysrec を強制終了しない");
     ok(
       fs.readFileSync(inter.sys, "utf8") === "partial-sys\n" &&
@@ -916,6 +918,185 @@ async function testStopTimeoutKeepsRecording() {
   const text = exists(out) ? fs.readFileSync(out, "utf8") : "";
   ok(rev.event === "remixed", `復旧できる（実際: ${rev.event}）`);
   ok(text.includes("fake-sys") && text.includes("fake-mic"), "書き終わった両方の音声が揃う");
+}
+
+// ====================================================================
+// [24]〜[26] 録音中にセッション JSON が読めなくなった場合（Issue #15）。
+const waitUntilDead = async (pid) => {
+  for (let i = 0; i < 50 && api.isAlive(pid); i++) await new Promise((r) => setTimeout(r, 100));
+  return !api.isAlive(pid);
+};
+const killQuietly = (pid) => {
+  try { process.kill(pid, "SIGKILL"); } catch {}
+};
+/** セッションのファイルが 1 つも残っていないか。 */
+const leftSessionFiles = (paths, id) =>
+  fs.readdirSync(paths.sessionsDir).filter((f) => f.startsWith(id));
+
+async function testStopWithoutSessionJson() {
+  console.log("\n[24] セッション JSON が読めなくても、手元の meta で停止・保存する");
+  const { ctx, root, recDir, paths } = makeCtx("no-json");
+  const breakers = {
+    "消失": (json) => fs.unlinkSync(json),
+    "破損": (json) => fs.writeFileSync(json, '{"id":"rec_'),
+    // 位置をディレクトリで塞ぎ、書き直しも失敗させる
+    "書き直し不可": (json) => { fs.unlinkSync(json); fs.mkdirSync(json); },
+  };
+  for (const [name, breakJson] of Object.entries(breakers)) {
+    const { sessionId, out, pid, meta } = await api.startRecording(ctx, startOpts(recDir, "both", name));
+    const { json } = api.sessionPaths(paths, sessionId);
+    try {
+      breakJson(json);
+      const ev = await muteErrors(() => api.stopRecording(ctx, sessionId, meta));
+      ok(ev.event === "stopped" && ev.path === out, `${name}: event=stopped（実際: ${ev.event} ${ev.message ?? ""}）`);
+      ok(await waitUntilDead(pid), `${name}: sysrec が終了する`);
+      const text = exists(out) ? fs.readFileSync(out, "utf8") : "";
+      ok(text.includes("fake-sys") && text.includes("fake-mic"), `${name}: 両方の音声が最終ファイルに入る`);
+      if (name === "書き直し不可") fs.rmdirSync(json);
+      const left = leftSessionFiles(paths, sessionId).filter((f) => !f.includes(".tmp-"));
+      ok(left.length === 0, `${name}: セッションファイルが残らない（実際: ${left.join(",") || "なし"}）`);
+    } finally {
+      killQuietly(pid);
+    }
+  }
+
+  // mix 失敗: JSON を書き直しておかないと remix が対象を見つけられない
+  const m = await api.startRecording(ctx, startOpts(recDir, "both", "mixfail"));
+  const mJson = api.sessionPaths(paths, m.sessionId).json;
+  fs.unlinkSync(mJson);
+  process.env.FAKE_MIX_FAIL = "1";
+  const warned = await api
+    .stopRecording(ctx, m.sessionId, m.meta)
+    .finally(() => { delete process.env.FAKE_MIX_FAIL; killQuietly(m.pid); });
+  ok(warned.event === "stop-warning" && warned.recoverable, `mix 失敗: stop-warning（実際: ${warned.event}）`);
+  ok(
+    JSON.stringify(api.readSessionMeta(mJson)) === JSON.stringify(m.meta),
+    "mix 失敗: JSON が元の内容で書き直されている"
+  );
+  const rev = await api.remix(ctx, { sessionId: m.sessionId });
+  ok(rev.event === "remixed" && exists(m.out), `mix 失敗: remix で復旧できる（実際: ${rev.event}）`);
+  ok(leftSessionFiles(paths, m.sessionId).length === 0, "mix 失敗: 復旧後にセッションファイルが残らない");
+
+  // sysrec の終了後に pid が無関係のプロセスへ再利用された状態
+  const r = await api.startRecording(ctx, startOpts(recDir, "both", "reused"));
+  const other = spawn("sleep", ["60"], { stdio: "ignore" });
+  let otherExited = false;
+  other.on("exit", () => (otherExited = true));
+  try {
+    process.kill(r.pid, "SIGTERM");
+    ok(await waitUntilDead(r.pid), "pid 再利用: 前提 - 本物の sysrec は終了済み");
+    fs.unlinkSync(api.sessionPaths(paths, r.sessionId).json);
+    const ev = await api.stopRecording(ctx, r.sessionId, { ...r.meta, pid: other.pid });
+    await new Promise((res) => setTimeout(res, 200)); // シグナルが届いていれば exit が来るまで待つ
+    ok(!otherExited && api.isAlive(other.pid), "pid 再利用: 無関係のプロセスは生き残る");
+    ok(ev.event === "stopped" && exists(r.out), `pid 再利用: 録音は保存される（実際: ${ev.event}）`);
+
+    // 別プロセスの pid を JSON に残すと、再起動後に録音中とみなされ、次の停止で巻き添えになる
+    const id = api.newSessionId();
+    const out = path.join(recDir, "reused-mixfail.m4a");
+    const inter = api.intermediatePaths(out);
+    for (const f of [inter.sys, inter.mic]) fs.writeFileSync(f, "recorded");
+    process.env.FAKE_MIX_FAIL = "1";
+    const failed = await api
+      .stopRecording(ctx, id, { ...r.meta, id, out, pid: other.pid })
+      .finally(() => delete process.env.FAKE_MIX_FAIL);
+    ok(failed.event === "stop-warning", `pid 再利用＋mix 失敗: stop-warning（実際: ${failed.event}）`);
+    const restored = api.restoreInProgressSessions(ctx);
+    ok(
+      !restored.active.some((s) => s.id === id) && restored.needsRemix.some((s) => s.id === id),
+      "pid 再利用＋mix 失敗: 再起動後は録音中ではなく復旧待ちになる"
+    );
+    const again = await api.remix(ctx, { sessionId: id });
+    ok(again.event === "remixed" && exists(out), `pid 再利用＋mix 失敗: remix で復旧できる（実際: ${again.event}）`);
+    await new Promise((res) => setTimeout(res, 200));
+    ok(!otherExited && api.isAlive(other.pid), "pid 再利用＋mix 失敗: 無関係のプロセスは生き残る");
+  } finally {
+    other.kill("SIGKILL");
+    killQuietly(r.pid);
+  }
+
+  // ps を実行できない・meta が無い・id が違う: どれもシグナルを送らない
+  const n = await api.startRecording(ctx, startOpts(recDir, "both", "undecided"));
+  const nJson = api.sessionPaths(paths, n.sessionId).json;
+  const originalPath = process.env.PATH;
+  try {
+    fs.unlinkSync(nJson);
+    for (const [name, meta] of [["meta 無し", undefined], ["id 不一致", { ...n.meta, id: "rec_other" }]]) {
+      const ev = await api.stopRecording(ctx, n.sessionId, meta);
+      ok(
+        ev.event === "stop-error" && ev.message === "セッションが見つかりません",
+        `${name}: 従来どおり stop-error（実際: ${ev.event} ${ev.message}）`
+      );
+    }
+    ok(fs.readdirSync(paths.sessionsDir).every((f) => !f.endsWith(".json")), "meta 無し・id 不一致: JSON を作らない");
+
+    process.env.PATH = path.join(root, "no-such-dir");
+    const ev = await muteErrors(() => api.stopRecording(ctx, n.sessionId, n.meta));
+    process.env.PATH = originalPath;
+    ok(
+      ev.event === "stop-error" && /録音が続いている可能性/.test(ev.message),
+      `ps 失敗: 録音が続いている可能性を伝える（実際: ${ev.event} ${ev.message}）`
+    );
+    ok(api.inspectStopError(ctx, n.sessionId).kind === "still-recording", "ps 失敗: 復旧の対象にしない");
+    await new Promise((res) => setTimeout(res, 500)); // シグナルが届いていれば終了している時間
+    ok(api.isAlive(n.pid), "どの場合も sysrec にシグナルを送らない");
+    ok(
+      api.restoreInProgressSessions(ctx).active.some((s) => s.id === n.sessionId),
+      "ps 失敗: 再起動すれば録音中として復元できる"
+    );
+    ok((await api.stopRecording(ctx, n.sessionId)).event === "stopped", "ps 失敗: その後に停止し直せる");
+  } finally {
+    process.env.PATH = originalPath;
+    killQuietly(n.pid);
+  }
+}
+
+async function testFinalizeWithoutSessionJson() {
+  console.log("\n[25] 終了検知からの保存: JSON が無ければ書き直し、正常終了なら残さない");
+  const { ctx, recDir, paths } = makeCtx("finalize-no-json");
+  fs.mkdirSync(paths.sessionsDir, { recursive: true });
+  const newMeta = (name, source) => {
+    const out = path.join(recDir, `${name}.m4a`);
+    const inter = api.intermediatePaths(out);
+    for (const f of source === "both" ? [inter.sys, inter.mic] : [out]) fs.writeFileSync(f, name);
+    return {
+      id: api.newSessionId(), pid: 999999, platform: "darwin", source, agc: "on",
+      out, bin: fakeBin, startedAt: Date.now(),
+    };
+  };
+
+  const failed = newMeta("watch-mixfail", "both");
+  process.env.FAKE_MIX_FAIL = "1";
+  const { ev } = await runWatcherOnDeadSession(ctx, failed).finally(() => delete process.env.FAKE_MIX_FAIL);
+  ok(ev.event === "stop-warning", `mix 失敗: stop-warning（実際: ${ev.event}）`);
+  const rev = await api.remix(ctx, { sessionId: failed.id });
+  ok(rev.event === "remixed", `mix 失敗: remix で復旧できる（実際: ${rev.event}）`);
+
+  for (const source of ["both", "system"]) {
+    const meta = newMeta(`twice-${source}`, source);
+    const both = await Promise.all([api.finalizeSession(ctx, meta), api.finalizeSession(ctx, meta)]);
+    ok(both.every((e) => e.event === "stopped"), `${source}: 同時に 2 回呼んでも stopped`);
+    ok(leftSessionFiles(paths, meta.id).length === 0, `${source}: 正常終了なら JSON が残らない`);
+    await api.finalizeSession(ctx, meta);
+    ok(leftSessionFiles(paths, meta.id).length === 0, `${source}: 保存後にもう一度呼んでも JSON が残らない`);
+    ok(exists(meta.out), `${source}: 保存済みの録音は残る`);
+  }
+}
+
+async function testStopSessionPassesMeta() {
+  console.log("\n[26] main: 停止時に watcher の meta をバックエンドへ渡す");
+  const meta = { id: "rec_main" };
+  let received;
+  await ui.RemoteMeetingRecorderPlugin.prototype.stopSession.call(
+    {
+      beginSaving: () => true,
+      watchers: new Map([[meta.id, { meta }]]),
+      backend: { stop: async (_id, m) => ((received = m), { event: "stopped" }) },
+      handleTerminal: () => {},
+    },
+    meta.id
+  );
+  ok(received === meta, "watchers から外す前の meta が渡る");
 }
 
 /**
@@ -1250,6 +1431,64 @@ async function testMicDenoiseDoctor() {
   );
 }
 
+async function testDarwinBackendPassesMeta() {
+  console.log("\n[28] macOS: バックエンド経由の停止でも、JSON が無ければ渡された meta を使う（Issue #15）");
+  const { ctx, recDir, paths } = makeCtx("mac-backend");
+  const original = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { ...original, value: "darwin" });
+  let backend;
+  try {
+    backend = api.createRecorderBackend({
+      getCtx: () => ctx, notify: () => {}, onFinalizing: () => {}, onTerminal: () => {},
+    });
+  } finally {
+    Object.defineProperty(process, "platform", original);
+  }
+  const { sessionId, out, pid, meta } = await api.startRecording(ctx, startOpts(recDir, "both", "backend"));
+  try {
+    fs.unlinkSync(api.sessionPaths(paths, sessionId).json);
+    const ev = await backend.stop(sessionId, meta);
+    ok(ev.event === "stopped" && exists(out), `event=stopped（実際: ${ev.event}）`);
+    ok(await waitUntilDead(pid), "sysrec が終了する");
+  } finally {
+    killQuietly(pid);
+  }
+}
+
+async function testWebStopWithoutSessionJson() {
+  console.log("\n[27] Windows: セッション JSON が無くても、開始時の meta で保存完了になる（Issue #15）");
+  const { ctx, recDir, paths } = makeCtx("web-no-json");
+  Object.assign(ctx.settings, { micNoiseGate: "off", sysNoiseGate: "off" });
+  await withWebAudioStubs(async () => {
+    let terminal = null;
+    const original = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { ...original, value: "win32" });
+    let backend;
+    try {
+      backend = api.createRecorderBackend({
+        getCtx: () => ctx, notify: () => {}, onFinalizing: () => {}, onTerminal: (e) => (terminal = e),
+      });
+    } finally {
+      Object.defineProperty(process, "platform", original);
+    }
+    const stops = {
+      "明示停止": (r) => backend.stop(r.sessionId, r.meta),
+      "予期しない終了": async (r) => {
+        await backend.onUnexpectedEnd(r.sessionId);
+        return terminal;
+      },
+    };
+    for (const [name, stop] of Object.entries(stops)) {
+      const r = await backend.start(startOpts(recDir, "mic", name));
+      fs.appendFileSync(r.out, "recorded");
+      fs.unlinkSync(api.sessionPaths(paths, r.sessionId).json);
+      const ev = await stop(r);
+      ok(ev?.event === "stopped" && ev.path === r.out, `${name}: event=stopped（実際: ${ev?.event}）`);
+      ok(leftSessionFiles(paths, r.sessionId).length === 0, `${name}: セッションファイルが残らない`);
+    }
+  });
+}
+
 async function testWebNoiseSuppression() {
   console.log("\n[23] Windows: getUserMedia の noiseSuppression が設定に連動する");
   const { ctx, recDir } = makeCtx("web-ns");
@@ -1476,6 +1715,11 @@ try {
   await testWatcherSurvivesNotifyFailure();
   await testStopErrorRecovery();
   await testStopTimeoutKeepsRecording();
+  await testStopWithoutSessionJson();
+  await testFinalizeWithoutSessionJson();
+  await testStopSessionPassesMeta();
+  await testWebStopWithoutSessionJson();
+  await testDarwinBackendPassesMeta();
   await testKeepIntermediatesOnSameTitle();
   await testWebTrackEndedWhileStarting();
   await testWebUnexpectedEnd();

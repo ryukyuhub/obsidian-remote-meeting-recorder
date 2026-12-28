@@ -2,8 +2,8 @@ import * as fs from "fs";
 import type { RecorderContext } from "../context";
 import type { SessionMeta, TerminalEvent } from "../types";
 import { sessionPaths } from "../state/paths";
-import { readSessionMeta, finalizeCleanup } from "../state/sessionStore";
-import { isAlive } from "./spawn";
+import { readSessionMeta, finalizeCleanup, restoreSessionMeta } from "../state/sessionStore";
+import { checkSessionProcess, isAlive } from "./spawn";
 import { mixOrRescue, normalizeFile, savedTerminalEvent } from "./mix";
 import { delay } from "../util/delay";
 import { existsWithSize, safeUnlink } from "../util/fsx";
@@ -42,17 +42,35 @@ export const STOP_WAIT = { tries: 200, everyMs: 100 };
  * 0.1s×200(=20s) ポーリング → finalizeSession。
  * 待っても終了を確認できなければ finalize へ進まず stop-error を返す。書き込み中の中間ファイルを
  * mix・削除すると録音を失うため、ファイルにもセッション情報にも触らず、後の復旧に委ねる。
+ * セッション JSON が読めなければ fallbackMeta（録音中にメモリで保持している meta）で停止する。
+ * 止めずに終わると sysrec が裏で録音を続けるため（Issue #15）。
  * wait はテストで待ち時間を縮めるためのもの（本番は既定値のまま使う）。
  */
 export async function stopRecording(
   ctx: RecorderContext,
   id: string,
+  fallbackMeta?: SessionMeta,
   wait: { tries: number; everyMs: number } = STOP_WAIT
 ): Promise<TerminalEvent> {
   const sp = sessionPaths(ctx.paths, id);
-  const meta = readSessionMeta(sp.json);
+  const saved = readSessionMeta(sp.json);
+  const meta = saved ?? (fallbackMeta?.id === id ? fallbackMeta : null);
   if (!meta) {
     return { event: "stop-error", sessionId: id, message: "セッションが見つかりません" };
+  }
+
+  if (!saved) {
+    const state = await checkSessionProcess(meta.pid, id);
+    // pid は別プロセスのものかもしれない。JSON に残すと再起動後に録音中とみなされ、次の停止で
+    // 無関係のプロセスを止めてしまうので、無効値にして渡す（JSON は finalize が書き直す）
+    if (state === "gone") return finalizeSession(ctx, { ...meta, pid: 0 });
+    restoreSessionMeta(ctx.paths, meta);
+    if (state === "unknown") {
+      return stopErrorEvent(
+        id,
+        new Error("sysrec の状態が分からず、録音が続いている可能性があります")
+      );
+    }
   }
 
   if (isAlive(meta.pid)) {
@@ -66,7 +84,10 @@ export async function stopRecording(
   const hasEnded = () => statusHasStopped(sp.status) || !isAlive(meta.pid);
   for (let i = 0; i < wait.tries && !hasEnded(); i++) await delay(wait.everyMs);
   if (!hasEnded()) {
-    return stopErrorEvent(id, new Error("sysrec の終了を確認できませんでした"));
+    return stopErrorEvent(
+      id,
+      new Error("sysrec が終了せず、録音が続いている可能性があります")
+    );
   }
 
   return finalizeSession(ctx, meta);
@@ -94,6 +115,7 @@ export function stopErrorEvent(id: string, e: unknown): TerminalEvent {
 }
 
 async function doFinalize(ctx: RecorderContext, meta: SessionMeta): Promise<TerminalEvent> {
+  restoreSessionMeta(ctx.paths, meta); // mix に失敗したとき remix が JSON を読む
   const sp = sessionPaths(ctx.paths, meta.id);
   const durationSec = parseDurationSec(sp.status);
 

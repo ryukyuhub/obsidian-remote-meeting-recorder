@@ -501,10 +501,11 @@ export default class RemoteMeetingRecorderPlugin extends Plugin {
     // 保存中の再停止は無視する（ビュー・ミニ窓・コマンドの全経路がここを通る）。
     // Windows では 2 回目の backend.stop が recorder なしで走り、書き込み途中で終端扱いになる。
     if (!this.beginSaving(id)) return;
+    const meta = this.watchers.get(id)?.meta; // セッション JSON が読めないときの控え
     this.watchers.delete(id); // interval は beginSaving が停止済み
     let ev: TerminalEvent;
     try {
-      ev = await this.backend.stop(id);
+      ev = await this.backend.stop(id, meta);
     } catch (e) {
       console.error("[remote-meeting-recorder] 停止処理に失敗", e);
       ev = stopErrorEvent(id, e);
@@ -676,8 +677,8 @@ export default class RemoteMeetingRecorderPlugin extends Plugin {
         // 書き込み中のファイルを触らないよう、ここでは復旧へ誘導しない。再起動時の復元が、
         // 終了済みなら復旧待ち・まだ動いていれば録音中（停止し直せる）に振り分ける。
         new Notice(
-          `⚠ 録音の終了処理がまだ終わっていません（${cause}）。` +
-            "しばらく待ってから Obsidian を再起動すると復旧できます。",
+          `⚠ 録音を停止できたか確認できません（${cause}）。` +
+            "Obsidian を再起動すると、録音が続いていれば停止し直せます。終わっていれば復旧できます。",
           NOTICE_LONG_MS
         );
         break;

@@ -1,6 +1,7 @@
 import { spawn } from "child_process";
 import * as fs from "fs";
 import { delay } from "../util/delay";
+import { execFileAsync } from "../util/exec";
 
 /**
  * pid が生存しているか（設計書 §8.1）。
@@ -13,6 +14,29 @@ export function isAlive(pid: number): boolean {
     return true;
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * pid がこのセッションの sysrec かを調べる（pid の再利用で無関係のプロセスを止めないため）。
+ * sysrec の引数には `<id>.pid` などセッション ID を含むパスが必ず入る。
+ * "unknown" は ps を実行できず、どちらとも言えないとき。
+ */
+export async function checkSessionProcess(
+  pid: number,
+  sessionId: string
+): Promise<"running" | "gone" | "unknown"> {
+  if (!isAlive(pid)) return "gone";
+  try {
+    const { stdout } = await execFileAsync("ps", ["-ww", "-o", "command=", "-p", String(pid)], {
+      timeout: 5000,
+    });
+    return stdout.includes(sessionId) ? "running" : "gone";
+  } catch (e) {
+    // ps は対象が無いだけでも失敗を返すので、調べる間に終了したのかを見分ける
+    if (!isAlive(pid)) return "gone";
+    console.error("[remote-meeting-recorder] 録音プロセスを確認できません", e);
+    return "unknown";
   }
 }
 
